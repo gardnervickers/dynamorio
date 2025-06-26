@@ -199,7 +199,7 @@ changes:
  - No compatibility changes yet.
 
 Further non-compatibility-affecting changes include:
- - Nothing yet.
+ - Added reg_is_avx512().
 
 **************************************************
 <hr>
