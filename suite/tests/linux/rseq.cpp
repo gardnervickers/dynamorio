@@ -112,6 +112,36 @@
 static __thread volatile struct rseq rseq_tls;
 /* Make it harder to find rseq_tls for DR's heuristic by adding more static TLS. */
 static __thread volatile struct rseq fill_up_tls[128];
+#ifdef RSEQ_TEST_LARGE_TLS
+/* i#8183: 64 KB of static TLS puts the struct rseq beyond the 32760-byte reach of an
+ * AArch64 str immediate from the thread pointer: glibc's registration (2.41+ places it
+ * in static TLS after the executable's) and, without glibc's, the end of this array
+ * farther from the thread pointer, which we register (see get_tls_rseq()).
+ */
+static __thread volatile struct rseq large_tls[64 * 1024 / sizeof(struct rseq) + 2]
+    __attribute__((aligned(64)));
+#    define RSEQ_TEST_LARGE_OFFSET (4095 * 8)
+#endif
+
+/* Returns the static-TLS struct rseq that we register when glibc does not. */
+static volatile struct rseq *
+get_tls_rseq()
+{
+#ifdef RSEQ_TEST_LARGE_TLS
+    uintptr_t tp = reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
+    volatile struct rseq *first = &large_tls[0];
+    volatile struct rseq *last = &large_tls[sizeof(large_tls) / sizeof(large_tls[0]) - 1];
+    uintptr_t first_addr = reinterpret_cast<uintptr_t>(first);
+    uintptr_t last_addr = reinterpret_cast<uintptr_t>(last);
+    uintptr_t first_dist = first_addr < tp ? tp - first_addr : first_addr - tp;
+    uintptr_t last_dist = last_addr < tp ? tp - last_addr : last_addr - tp;
+    volatile struct rseq *farther = first_dist > last_dist ? first : last;
+    assert((first_dist > last_dist ? first_dist : last_dist) > RSEQ_TEST_LARGE_OFFSET);
+    return farther;
+#else
+    return &rseq_tls;
+#endif
+}
 
 extern "C" void
 test_rseq_native_abort_handler();
@@ -173,10 +203,14 @@ register_rseq()
          */
         int res = syscall(SYS_rseq, reg_rseq, sizeof(*reg_rseq), 0, RSEQ_SIG);
         assert(res == -1 && (errno == EBUSY || errno == ENOSYS));
+#    ifdef RSEQ_TEST_LARGE_TLS
+        assert(__rseq_offset > RSEQ_TEST_LARGE_OFFSET);
+#    endif
     } else {
 #endif
-        rseq_tls.cpu_id = RSEQ_CPU_ID_UNINITIALIZED;
-        int res = syscall(SYS_rseq, &rseq_tls, sizeof(rseq_tls), 0, RSEQ_SIG);
+        volatile struct rseq *tls_rseq = get_tls_rseq();
+        tls_rseq->cpu_id = RSEQ_CPU_ID_UNINITIALIZED;
+        int res = syscall(SYS_rseq, tls_rseq, sizeof(*tls_rseq), 0, RSEQ_SIG);
         assert(res == 0 || (res == -1 && errno == ENOSYS));
 #ifdef GLIBC_RSEQ
     }
@@ -193,7 +227,7 @@ get_my_rseq()
         return reinterpret_cast<struct rseq *>(
             reinterpret_cast<byte *>(__builtin_thread_pointer()) + __rseq_offset);
 #endif
-    return &rseq_tls;
+    return get_tls_rseq();
 }
 
 #ifdef RSEQ_TEST_FLAT_MAP

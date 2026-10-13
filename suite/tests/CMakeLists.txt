@@ -5901,6 +5901,15 @@ if (UNIX)
       append_property_string(TARGET linux.rseq_glibc_relr LINK_FLAGS
         "-Wl,-z,pack-relative-relocs")
     endif ()
+    # i#8183: a struct rseq farther from the thread pointer than an AArch64 str
+    # immediate reaches: glibc's registration after 64 KB of static TLS, and without
+    # glibc's, the test's own at the far end of that TLS.
+    tobuild(linux.rseq_largetls linux/rseq.cpp)
+    append_property_list(TARGET linux.rseq_largetls
+      COMPILE_DEFINITIONS "RSEQ_TEST_LARGE_TLS")
+    torunonly(linux.rseq_largetls_noglibc linux.rseq_largetls linux/rseq.cpp "" "")
+    set(linux.rseq_largetls_noglibc_expectbase "rseq")
+    set(linux.rseq_largetls_noglibc_env "GLIBC_TUNABLES=glibc.pthread.rseq=0")
     # A whole-file mapping of the executable, as libunwind makes, is not a module.
     tobuild(linux.rseq_flatmap linux/rseq.cpp)
     append_property_list(TARGET linux.rseq_flatmap

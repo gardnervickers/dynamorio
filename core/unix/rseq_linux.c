@@ -387,7 +387,7 @@ rseq_analyze_instructions(rseq_region_t *info)
             IF_DEBUG(
                 &&!check_filter("api.rseq;linux.rseq;linux.rseq_table;linux.rseq_noarray;"
                                 "linux.rseq_glibc_lld;linux.rseq_glibc_relr;"
-                                "linux.rseq_flatmap",
+                                "linux.rseq_flatmap;linux.rseq_largetls",
                                 get_short_name(get_application_name())))) {
             REPORT_FATAL_ERROR_AND_EXIT(RSEQ_BEHAVIOR_UNSUPPORTED, 3,
                                         get_application_name(), get_application_pid(),
