@@ -102,13 +102,17 @@ create_base_disp_for_save_restore(uint base_reg, bool is_single_reg, reg_type_t 
         opsz = is_single_reg ? OPSZ_16 : OPSZ_32;
         offset = num_saved * 16;
         break;
+    /* One priv_mcontext_t slot per SVE register, as in append_save_simd_reg():
+     * d_r_arch_init() checks that the vector length divides the slot size, so
+     * these offsets can be encoded as multiples of it.
+     */
     case SVE_ZREG_TYPE:
         opsz = opnd_size_from_bytes(proc_get_vector_length_bytes());
-        offset = num_saved * proc_get_vector_length_bytes();
+        offset = num_saved * sizeof(dr_simd_t);
         break;
     case SVE_PREG_TYPE:
         opsz = opnd_size_from_bytes(proc_get_vector_length_bytes() / 8);
-        offset = num_saved * (proc_get_vector_length_bytes() / 8);
+        offset = num_saved * sizeof(dr_svep_t);
         break;
     default: ASSERT_NOT_REACHED();
     }
