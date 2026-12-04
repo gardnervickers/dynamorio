@@ -2836,6 +2836,11 @@ privload_early_inject(void **sp, byte *old_libdr_base, size_t old_libdr_size)
     memset(&mc, 0, sizeof(mc));
     mc.xsp = (reg_t)sp;
     mc.pc = entry;
+#        if defined(AARCH64) && defined(LINUX)
+    /* dr_reserve_x18(): the app's X18 starts as the kernel's zero, in its slot. */
+    if (x18_reserved)
+        mc.r18 = x18_initial;
+#        endif
     dynamo_start(&mc);
 }
 #    endif /* !defined(STANDALONE_UNIT_TEST) && !defined(STATIC_LIBRARY) */

@@ -6862,6 +6862,44 @@ dr_insert_redirect_entry_jump(void *drcontext, instrlist_t *ilist, instr_t *wher
 #endif
 }
 
+#if defined(AARCH64) && defined(LINUX)
+/* See dr_reserve_x18().  Written once from dr_client_main(). */
+bool x18_reserved;
+uint x18_app_offs;
+reg_t x18_initial;
+
+reg_t *
+x18_app_slot(dcontext_t *dcontext)
+{
+    return (reg_t *)(os_get_dr_tls_base(dcontext) + x18_app_offs);
+}
+#endif
+
+DR_API
+bool
+dr_reserve_x18(uint app_value_offs, reg_t initial_value)
+{
+#if defined(AARCH64) && defined(LINUX)
+    CLIENT_ASSERT(!dynamo_initialized, "dr_reserve_x18(): call from dr_client_main()");
+    x18_reserved = true;
+    x18_app_offs = app_value_offs;
+    x18_initial = initial_value;
+    return true;
+#else
+    return false;
+#endif
+}
+
+DR_API
+app_pc
+dr_fragment_tag_at(void *drcontext, byte *cache_pc)
+{
+    dcontext_t *dcontext = (dcontext_t *)drcontext;
+    fragment_t wrapper;
+    fragment_t *f = fragment_pclookup(dcontext, cache_pc, &wrapper);
+    return f == NULL ? NULL : f->tag;
+}
+
 DR_API
 byte *
 dr_redirect_native_target(void *drcontext)

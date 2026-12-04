@@ -576,6 +576,10 @@ get_clone_record_vfork_parent(void *record);
 #if defined(AARCHXX) || defined(RISCV64)
 reg_t
 get_clone_record_stolen_value(void *record);
+#if defined(AARCH64) && defined(LINUX)
+reg_t
+get_clone_record_x18_value(void *record);
+#endif
 
 #    ifdef ARM
 uint /* dr_isa_mode_t but we have a header ordering problem */

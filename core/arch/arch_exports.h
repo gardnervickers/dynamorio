@@ -557,6 +557,14 @@ reg_t
 get_stolen_reg_val(priv_mcontext_t *context);
 void
 set_stolen_reg_val(priv_mcontext_t *mc, reg_t newval);
+#    if defined(AARCH64) && defined(LINUX)
+/* dr_reserve_x18(): X18 holds a client value; the app's X18 is in a TLS slot. */
+extern bool x18_reserved;
+extern uint x18_app_offs;
+extern reg_t x18_initial;
+reg_t *
+x18_app_slot(dcontext_t *dcontext);
+#    endif
 #    ifdef RISCV64
 reg_t
 get_tp_reg_val(priv_mcontext_t *mc);

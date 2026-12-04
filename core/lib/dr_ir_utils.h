@@ -1035,6 +1035,38 @@ DR_API
 void
 dr_insert_redirect_entry_jump(void *drcontext, instrlist_t *ilist, instr_t *where);
 
+DR_API
+/**
+ * Reserves X18 for the client inside the code cache.  DR keeps treating X18 as
+ * an application register, and the client keeps its own value there (e.g. a
+ * counter): cache exits and entries, clean calls and signal interruptions
+ * preserve it like any application register.  The application's own X18 lives
+ * in the raw TLS slot at \p app_value_offs (from dr_raw_tls_calloc()), and the
+ * client must route the application's non-branch uses of X18 through it.  DR then:
+ *  - mangles an indirect branch whose target register is X18 to take the target
+ *    from the slot;
+ *  - writes the slot's value as X18 into the signal frame it gives an
+ *    application handler, and on sigreturn stores the frame's X18 in the slot
+ *    while X18 keeps its current (client) value;
+ *  - starts each new thread (the initial thread and each one DR's clone handling
+ *    creates) with X18 = \p initial_value and the slot copied from the parent
+ *    thread (zero for the initial thread).
+ * Must be called from dr_client_main().
+ *
+ * \note AArch64 Linux only: returns false on other platforms.
+ */
+bool
+dr_reserve_x18(uint app_value_offs, reg_t initial_value);
+
+DR_API
+/**
+ * Returns the tag of the fragment containing code cache address \p cache_pc, or
+ * NULL if none does.  This walks the cache unit, so it is meant for rare paths.
+ * \note May only be called from a clean call from the cache.
+ */
+app_pc
+dr_fragment_tag_at(void *drcontext, byte *cache_pc);
+
 /** Flags to request non-default preservation of state in a clean call */
 #define SPILL_SLOT_REDIRECT_NATIVE_TGT SPILL_SLOT_1
 
