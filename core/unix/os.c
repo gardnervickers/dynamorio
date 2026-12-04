@@ -2467,7 +2467,12 @@ os_tls_thread_exit(local_state_t *local_state)
 
 #    if (defined(AARCHXX) || defined(RISCV64)) && !defined(MACOS)
         if (os_tls->custom_privlib_tls) {
-            privload_tls_exit((void *)read_thread_register(TLS_REG_LIB));
+            /* Clear the thread register first: our TLS checks read DR's slot
+             * through it, and the block is freed (and maybe unmapped) here.
+             */
+            void *tp = (void *)read_thread_register(TLS_REG_LIB);
+            write_thread_register(NULL);
+            privload_tls_exit(tp);
         }
 #    endif
 
@@ -4431,6 +4436,8 @@ dr_create_client_thread(void (*func)(void *param), void *arg)
      * XXX: Find a way to put this in os_clone_* to simplify the code?
      */
     void *our_tls = (void *)read_thread_register(LIB_SEG_TLS);
+    void *child_tls = NULL;
+    uint clone_flags = flags;
     if (INTERNAL_OPTION(private_loader)) {
         write_thread_register(NULL);
     } else {
@@ -4439,17 +4446,24 @@ dr_create_client_thread(void (*func)(void *param), void *arg)
          * code is better, in some cases it is a big advantage to be able to run
          * some limited app code in a static-DR setup).
          */
-        void *child_tls = privload_tls_init(our_tls);
-        write_thread_register(child_tls);
-        byte **dr_tls_base_addr = (byte **)get_dr_tls_base_addr();
-        ASSERT(dr_tls_base_addr != NULL);
-        *dr_tls_base_addr = NULL;
-        /* client_thread_run() will set get_os_tls()->custom_privlib_tls for
+        child_tls = privload_tls_init(our_tls);
+        *(byte **)((byte *)child_tls + DR_TLS_BASE_OFFSET) = NULL;
+        /* CLONE_SETTLS installs it in the child only.  Were it in our own thread
+         * register while the child starts, a signal to us would find the
+         * child's dcontext once the child's dynamo_thread_init() filled its DR
+         * slot.  The clone record keeps flags without it, as the child must not
+         * treat this TLS as the app's.
+         * client_thread_run() will set get_os_tls()->custom_privlib_tls for
          * triggering privload_tls_exit() in os_tls_thread_exit().
          */
+        clone_flags |= CLONE_SETTLS;
     }
+#    else
+    void *child_tls = NULL;
+    uint clone_flags = flags;
 #    endif
-    thread_id_t newpid = dynamorio_clone(flags, xsp, NULL, NULL, NULL, client_thread_run);
+    thread_id_t newpid =
+        dynamorio_clone(clone_flags, xsp, NULL, child_tls, NULL, client_thread_run);
     /* i#3526 switch DR's tls back to the original one before cloning. */
     os_clone_post(dcontext);
 #    if defined(AARCHXX) || defined(RISCV64)
@@ -4460,6 +4474,8 @@ dr_create_client_thread(void (*func)(void *param), void *arg)
         os_switch_lib_tls(dcontext, false /*to dr*/);
     if (newpid < 0) {
         LOG(THREAD, LOG_ALL, 1, "client thread creation failed: %d\n", newpid);
+        if (child_tls != NULL)
+            privload_tls_exit(child_tls);
         return false;
     } else if (newpid == 0) {
         /* dynamorio_clone() should have called client_thread_run directly */
