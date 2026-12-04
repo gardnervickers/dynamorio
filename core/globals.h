@@ -574,6 +574,8 @@ dynamo_thread_exit(void);
 void
 dynamo_thread_stack_free_and_exit(byte *stack);
 int
+dynamo_thread_exit_dcontext(dcontext_t *dcontext);
+int
 dynamo_other_thread_exit(thread_record_t *tr _IF_WINDOWS(bool detach_stacked_callbacks));
 void
 dynamo_thread_under_dynamo(dcontext_t *dcontext);
@@ -827,6 +829,16 @@ struct _dcontext_t {
      * a new callback's as well, we should be able to get rid of this
      */
     bool initialized; /* has this context been used yet? */
+#if defined(AARCH64) && defined(LINUX)
+    /* Set from dr_redirect_entry() returning an entry until the thread reaches
+     * the routine of dr_emit_redirect_entry_routine(): meanwhile the current clean
+     * call ends with that routine's entry to asynch_target's fragment, not a
+     * return to its call site.  It sits in
+     * padding: the dcontext's size decides when a process with several threads
+     * grows its heap, and with that when it makes system calls.
+     */
+    bool redirect_entry_armed;
+#endif
     thread_id_t owning_thread;
 #ifdef UNIX
     process_id_t owning_process; /* handle shared address space w/o shared pid */

@@ -741,6 +741,26 @@ d_r_arch_init(void)
      */
     ASSERT(offsetof(local_state_extended_t, spill_space) == 0);
     ASSERT(offsetof(local_state_extended_t, table_space) == sizeof(spill_state_t));
+#if defined(AARCH64) && !defined(DR_HOST_NOT_TARGET)
+    /* Our context switches save each Z register to a dr_simd_t slot, and each P
+     * register to a dr_svep_t slot, with SVE loads and stores whose offsets
+     * scale with the vector length: so the length must divide the slot size.
+     * A longer vector would not fit, and other lengths (e.g. 48 bytes) cannot
+     * be encoded.
+     */
+    if (proc_has_feature(FEATURE_SVE)) {
+        const uint vl = proc_get_vector_length_bytes();
+        if (vl == 0 || vl > sizeof(dr_simd_t) || sizeof(dr_simd_t) % vl != 0) {
+            char vl_str[16];
+            snprintf(vl_str, BUFFER_SIZE_ELEMENTS(vl_str), "%u", vl);
+            NULL_TERMINATE_BUFFER(vl_str);
+            REPORT_FATAL_ERROR_AND_EXIT(SVE_VECTOR_LENGTH_UNSUPPORTED, 3,
+                                        get_application_name(), get_application_pid(),
+                                        vl_str);
+            ASSERT_NOT_REACHED();
+        }
+    }
+#endif
 #ifdef WINDOWS
     /* syscalls_init() should have already set the syscall_method so go ahead
      * and create the globlal_do_syscall now */
@@ -2075,6 +2095,46 @@ get_clean_call_pending_signal(dcontext_t *dcontext)
     generated_code_t *code = get_emitted_routines_code(GLOBAL_DCONTEXT);
     ASSERT(code != NULL && code->clean_call_pending_signal != NULL);
     return (cache_pc)code->clean_call_pending_signal;
+}
+
+/* The one routine from emit_redirect_entry_routine_at(), in client memory. */
+static cache_pc redirect_entry_routine_start;
+static cache_pc redirect_entry_routine_end;
+
+/* Writes the routine of emit_redirect_entry_routine() at pc, which has room for
+ * size bytes, and records where it is for the signal handler.  Returns the end of
+ * the routine, or NULL if it does not fit or a routine was written before.
+ */
+byte *
+emit_redirect_entry_routine_at(dcontext_t *dcontext, byte *pc, size_t size)
+{
+    uint buf[REDIRECT_ENTRY_ROUTINE_WORDS];
+    uint words = emit_redirect_entry_routine(dcontext, buf);
+    if (redirect_entry_routine_start != NULL || words * sizeof(uint) > size ||
+        !ALIGNED(pc, sizeof(uint)))
+        return NULL;
+    memcpy(pc, buf, words * sizeof(uint));
+    machine_cache_sync(pc, pc + words * sizeof(uint), true);
+    redirect_entry_routine_end = pc + words * sizeof(uint);
+    /* Published last: the signal handler reads the start first. */
+    redirect_entry_routine_start = pc;
+    return redirect_entry_routine_end;
+}
+
+/* Where dr_insert_redirect_entry_jump() enters that routine, with x0 and x1 saved:
+ * past its first instruction, which saves them.  NULL before it is written.
+ */
+cache_pc
+get_redirect_entry_routine_jump_target(void)
+{
+    return redirect_entry_routine_start == NULL ? NULL : redirect_entry_routine_start + 4;
+}
+
+bool
+in_redirect_entry_routine(cache_pc pc)
+{
+    cache_pc start = redirect_entry_routine_start;
+    return start != NULL && pc >= start && pc < redirect_entry_routine_end;
 }
 #endif
 

@@ -344,15 +344,16 @@ proc_has_feature_imp(feature_bit_t feature_bit)
     ushort feat_nibble = GET_FEAT_VAL(feature_bit);
     bool exact_match = GET_FEAT_EXACT_MATCH(feature_bit);
 
-    if (feat_nsflag) {
-        // special case where a value of 0xF signifies the feature is not present
-        has_feature = (reg_nibble != 0xF);
-    } else {
-        if (exact_match)
-            has_feature = (reg_nibble == feat_nibble);
-        else
-            has_feature = (reg_nibble >= feat_nibble);
-    }
+    if (feat_nsflag && reg_nibble == 0xF) {
+        /* Special case where a value of 0xF signifies that the feature and those it
+         * extends are not present, e.g. ID_AA64PFR0.FP == 0xF means no FP at all,
+         * while 0 means FP without FP16.
+         */
+        has_feature = false;
+    } else if (exact_match)
+        has_feature = (reg_nibble == feat_nibble);
+    else
+        has_feature = (reg_nibble >= feat_nibble);
 
     return has_feature;
 }
