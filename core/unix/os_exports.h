@@ -226,6 +226,9 @@ thread_id_t
 get_tls_thread_id(void);
 thread_id_t
 get_sys_thread_id(void);
+/* For early injection only: see d_r_get_thread_id(). */
+void
+os_set_early_inject_thread_id(void);
 bool
 is_thread_terminated(dcontext_t *dcontext);
 void

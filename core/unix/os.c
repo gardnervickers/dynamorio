@@ -270,6 +270,11 @@ DECLARE_CXTSWPROT_VAR(static mutex_t set_thread_area_lock,
 
 static bool first_thread_tls_initialized;
 static bool last_thread_tls_exited;
+/* The id of a freshly exec'd process's only thread, for d_r_get_thread_id() before
+ * that thread's TLS exists (os_set_early_inject_thread_id()). INVALID_THREAD_ID
+ * otherwise.
+ */
+static thread_id_t early_inject_thread_id = INVALID_THREAD_ID;
 
 tls_type_t tls_global_type;
 
@@ -2427,6 +2432,8 @@ os_tls_init(void)
                                                 sizeof(tls_slot_t) HEAPACCT(ACCT_OTHER));
     memset(tls_table, 0, MAX_THREADS * sizeof(tls_slot_t));
 #endif
+    /* The thread can now read its own id from TLS. */
+    early_inject_thread_id = INVALID_THREAD_ID;
     if (!first_thread_tls_initialized) {
         first_thread_tls_initialized = true;
         if (last_thread_tls_exited) /* re-attach */
@@ -3231,9 +3238,23 @@ d_r_get_thread_id(void)
     thread_id_t id = get_tls_thread_id();
     if (id != INVALID_THREAD_ID)
         return id;
-    else
-        return get_sys_thread_id();
+    /* Early injection initializes DR in a process that execve() left with one
+     * thread, and no other thread exists until this one's TLS does: until then
+     * its id is the one asked for at injection. Init takes and releases locks
+     * thousands of times before the TLS exists, and each acquire asks.
+     */
+    if (early_inject_thread_id != INVALID_THREAD_ID)
+        return early_inject_thread_id;
+    return get_sys_thread_id();
 }
+
+#ifdef LINUX
+void
+os_set_early_inject_thread_id(void)
+{
+    early_inject_thread_id = (thread_id_t)dynamorio_syscall(SYS_gettid, 0);
+}
+#endif
 
 thread_id_t
 get_tls_thread_id(void)
@@ -4413,6 +4434,8 @@ dr_create_client_thread(void (*func)(void *param), void *arg)
         CLONE_SIGHAND
             /* CLONE_THREAD required.  Signals and itimers are private anyway. */
             IF_VMX86(| (os_in_vmkernel_userworld() ? CLONE_THREAD : 0));
+    /* The new thread must never take this thread's id. */
+    early_inject_thread_id = INVALID_THREAD_ID;
     pre_second_thread();
     /* need to share signal handler table, prior to creating clone record */
     handle_clone(dcontext, flags);

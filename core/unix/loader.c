@@ -2474,6 +2474,8 @@ privload_early_inject(void **sp, byte *old_libdr_base, size_t old_libdr_size)
     }
 
     kernel_init_sp = (void *)sp;
+    /* execve() leaves this process with only this thread. */
+    os_set_early_inject_thread_id();
 
     /* XXX i#47: for Linux, we can't easily have this option on by default as
      * code like get_application_short_name() called from drpreload before
