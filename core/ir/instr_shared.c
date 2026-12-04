@@ -294,6 +294,11 @@ instr_reuse(void *drcontext, instr_t *instr)
 #endif
     instr_t *next = instr->next;
     instr_t *prev = instr->prev;
+    /* An up-decode keeps the note its owner attached, and a meta instr keeps
+     * its translation (an app instr's is reset from its raw bits by the caller).
+     */
+    void *note = instr->note;
+    app_pc translation = mangle ? NULL : instr->translation;
     if (instr_raw_bits_valid(instr)) {
         if (instr_has_allocated_bits(instr)) {
             /* pretend has no allocated bits to prevent freeing of them */
@@ -308,6 +313,8 @@ instr_reuse(void *drcontext, instr_t *instr)
     /* now re-add them */
     instr->next = next;
     instr->prev = prev;
+    instr->note = note;
+    instr->translation = translation;
     if (bits != NULL) {
         instr->bytes = bits;
         instr->length = len;
@@ -1785,7 +1792,10 @@ instr_decode(dcontext_t *dcontext, instr_t *instr)
         instr_reuse(dcontext, instr);
         DEBUG_EXT_DECLARE(next_pc =) decode(dcontext, instr_get_raw_bits(instr), instr);
 #ifndef NOT_DYNAMORIO_CORE_PROPER
-        if (expand_should_set_translation(dcontext))
+        /* Only an app instr's raw bits are its app pc: a meta instr a client
+         * built from raw bits keeps its own (normally NULL) translation.
+         */
+        if (expand_should_set_translation(dcontext) && instr_is_app(instr))
             instr_set_translation(instr, instr_get_raw_bits(instr));
 #endif
         dr_set_isa_mode(dcontext, old_mode, NULL);

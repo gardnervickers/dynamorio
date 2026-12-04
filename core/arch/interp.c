@@ -7822,7 +7822,11 @@ forward_eflags_analysis(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr
     uint eflags_6 = 0; /* holds flags written so far (in read slots) */
     int eflags_result = 0;
     for (in = instr; in != NULL; in = instr_get_next_expanded(dcontext, ilist, in)) {
-        if (!instr_valid(in) || instr_is_cti(in)) {
+        /* A meta instr a client inserted as raw bits stops the scan as a cti
+         * does, rather than being decoded for its flags.
+         */
+        if ((instr_is_meta(in) && !instr_opcode_valid(in)) || !instr_valid(in) ||
+            instr_is_cti(in)) {
             /* give up */
             break;
         }
