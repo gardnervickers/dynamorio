@@ -41,6 +41,7 @@
 #    include <sys/syscall.h>
 #    include <errno.h>
 #    include <fcntl.h>
+#    include <limits.h>
 #    ifdef LINUX
 #        include <fenv.h>
 #    endif
@@ -76,6 +77,11 @@ main()
         perror("getrlimit failed");
         return 1;
     }
+    /* DR keeps its -steal_fds range at the top of the soft limit it saw at startup,
+     * without lowering the limits the app sees.
+     */
+    const int dr_fd_end = rlimit.rlim_cur > INT_MAX ? INT_MAX : (int)rlimit.rlim_cur;
+    const int dr_fd_start = dr_fd_end > DR_STEAL_FDS ? dr_fd_end - DR_STEAL_FDS : 0;
     if (rlimit.rlim_max != rlimit.rlim_cur) {
         rlimit.rlim_cur = rlimit.rlim_max;
         if (setrlimit(RLIMIT_NOFILE, &rlimit) != 0) {
@@ -83,15 +89,15 @@ main()
             return 1;
         }
     }
-    /* DR keeps its -steal_fds range at the top of the app's soft limit without
-     * lowering the limits the app sees, so there is nothing to check here.
+    /* Test i#357: the app cannot dup onto or close the FDs DR holds in its range,
+     * such as the client's open file.  DR takes the lowest free FDs there, and the
+     * app opens none so high, so the open ones are DR's.
      */
-
-    /* Test i#357: FDs above the app's limit, natively invalid, must stay
-     * unusable by the app under DR too.
-     */
-    /* Test dup/close for stolen FDs. */
-    for (int i = rlimit.rlim_max; i < rlimit.rlim_max + DR_STEAL_FDS; i++) {
+    int dr_fds = 0;
+    for (int i = dr_fd_start; i < dr_fd_end; i++) {
+        if (fcntl(i, F_GETFD) == -1)
+            continue;
+        dr_fds++;
         if (IF_LINUX_ELSE(i % 2 == 0, true)) {
             /* Note that on AArch64 dup2 is not available and is automatically replaced
              * with dup3.
@@ -109,6 +115,8 @@ main()
         if (close(i) != -1 || errno != EBADF)
             print("Expected close to return EBADF for stolen FD %d\n", i);
     }
+    if (dr_fds == 0)
+        print("Expected DR to hold an FD in [%d, %d)\n", dr_fd_start, dr_fd_end);
     /* Test dup/close for non-stolen FDs. */
     for (int i = rlimit.rlim_max - 1; i >= rlimit.rlim_max - 10; i--) {
         if (IF_LINUX_ELSE(i % 2 == 0, true)) {
@@ -158,8 +166,7 @@ main()
      * any unopen or DR-private FDs.
      * [rlim_max-20, rlim_max-10) are unopen
      * [rlim_max-10, rlim_max) are open
-     * [rlim_max, rlim_max + DR_STEAL_FDS) are DR-private when run under DR,
-     * and outside the allowed FD range when run natively.
+     * [rlim_max, rlim_max + DR_STEAL_FDS) are outside the allowed FD range.
      */
     if (syscall(__NR_close_range, rlimit.rlim_max - 20,
                 rlimit.rlim_max + DR_STEAL_FDS - 1, 0) == -1) {

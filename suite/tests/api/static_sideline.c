@@ -84,7 +84,12 @@ sideline_run(void *arg)
     char buf[MAXIMUM_PATH];
     strcpy(buf, "sideline_tmp_XXXXXX");
     int fd = mkstemp(buf);
-    close(fd);
+    if (fd == -1)
+        dr_fprintf(STDERR, "mkstemp failed\n");
+    else {
+        close(fd);
+        unlink(buf);
+    }
 
     dr_event_signal(child_alive[i]);
     if (first_detach) {
