@@ -50,6 +50,7 @@
  * http://msdn.microsoft.com/en-us/library/xa0d9ste.aspx
  */
 #define INSTR_INLINE extern inline
+#define DR_IR_QUERIES_OUT_OF_LINE 1
 
 #include "../globals.h"
 #include "isa_regdeps/encoding_common.h"

@@ -918,4 +918,101 @@ enum {
 
 #include "instr_inline_api.h"
 
+/* Inside the core, the IR queries that block building asks of every instruction
+ * are inline: across translation units each was a call, and d_r_mangle() asks
+ * 15-20 per instruction.  The exported functions remain, defined in
+ * instr_shared.c, which sets DR_IR_QUERIES_OUT_OF_LINE.
+ */
+#if defined(DR_FAST_IR) && !defined(DR_IR_QUERIES_OUT_OF_LINE) && \
+    !defined(STANDALONE_DECODER)
+static inline int
+instr_get_opcode_inline(instr_t *instr)
+{
+    if (instr->opcode == OP_UNDECODED)
+        instr_decode_with_current_dcontext(instr);
+    return instr->opcode;
+}
+
+static inline bool
+instr_opcode_valid_inline(instr_t *instr)
+{
+    return instr->opcode != OP_INVALID && instr->opcode != OP_UNDECODED;
+}
+#    define instr_get_opcode instr_get_opcode_inline
+#    define instr_opcode_valid instr_opcode_valid_inline
+
+#    ifdef AARCH64
+/* One switch classifies a control transfer, as the four _arch predicates do. */
+enum {
+    INSTR_CTI_CBR = 0x1,
+    INSTR_CTI_UBR = 0x2,
+    INSTR_CTI_MBR = 0x4,
+    INSTR_CTI_CALL = 0x8,
+};
+
+static inline uint
+instr_cti_class(instr_t *instr)
+{
+    switch (instr_get_opcode_inline(instr)) {
+    case OP_bcond:
+    case OP_cbnz:
+    case OP_cbz:
+    case OP_tbnz:
+    case OP_tbz: return INSTR_CTI_CBR;
+    case OP_b: return INSTR_CTI_UBR;
+    case OP_bl: return INSTR_CTI_CALL;
+    case OP_blr:
+    case OP_blraa:
+    case OP_blrab:
+    case OP_blraaz:
+    case OP_blrabz: return INSTR_CTI_MBR | INSTR_CTI_CALL;
+    case OP_br:
+    case OP_braa:
+    case OP_brab:
+    case OP_braaz:
+    case OP_brabz:
+    case OP_ret:
+    case OP_retaa:
+    case OP_retab: return INSTR_CTI_MBR;
+    default: return 0;
+    }
+}
+
+static inline bool
+instr_is_cti_inline(instr_t *instr)
+{
+    return instr_cti_class(instr) != 0;
+}
+
+static inline bool
+instr_is_cbr_inline(instr_t *instr)
+{
+    return TEST(INSTR_CTI_CBR, instr_cti_class(instr));
+}
+
+static inline bool
+instr_is_ubr_inline(instr_t *instr)
+{
+    return TEST(INSTR_CTI_UBR, instr_cti_class(instr));
+}
+
+static inline bool
+instr_is_mbr_inline(instr_t *instr)
+{
+    return TEST(INSTR_CTI_MBR, instr_cti_class(instr));
+}
+
+static inline bool
+instr_is_call_inline(instr_t *instr)
+{
+    return TEST(INSTR_CTI_CALL, instr_cti_class(instr));
+}
+#        define instr_is_cti instr_is_cti_inline
+#        define instr_is_cbr instr_is_cbr_inline
+#        define instr_is_ubr instr_is_ubr_inline
+#        define instr_is_mbr instr_is_mbr_inline
+#        define instr_is_call instr_is_call_inline
+#    endif
+#endif
+
 #endif /* _INSTR_H_ */
