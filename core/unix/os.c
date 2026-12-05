@@ -11645,6 +11645,33 @@ find_dynamo_library_vm_areas(void)
     add_dynamo_vm_area(get_dynamorio_dll_start(), get_dynamorio_dll_end(),
                        MEMPROT_READ | MEMPROT_WRITE | MEMPROT_EXEC,
                        true /* from image */ _IF_DEBUG(dynamorio_library_filepath));
+    {
+        /* Fault in all of our own code now. Otherwise this process takes a page
+         * fault the first time it runs each page of our code, at a point that
+         * depends on where in the library each function lands, and under Seedbox
+         * a fault is a guest exception return like any other: an unrelated change
+         * to our code layout then moves the simulation. Faulting it all in here
+         * puts every such fault at one fixed point of start-up.
+         */
+        byte *base = get_dynamorio_dll_start();
+        ELF_HEADER_TYPE *eh = (ELF_HEADER_TYPE *)base;
+        ELF_PROGRAM_HEADER_TYPE *ph = (ELF_PROGRAM_HEADER_TYPE *)(base + eh->e_phoff);
+        ptr_int_t delta = 0;
+        bool first = true;
+        for (int i = 0; i < eh->e_phnum; i++) {
+            if (ph[i].p_type != PT_LOAD)
+                continue;
+            if (first) {
+                delta = (ptr_int_t)base - (ptr_int_t)ALIGN_BACKWARD(ph[i].p_vaddr, PAGE_SIZE);
+                first = false;
+            }
+            if (!TEST(PF_X, ph[i].p_flags))
+                continue;
+            for (volatile byte *pc = (byte *)ALIGN_BACKWARD(ph[i].p_vaddr + delta, PAGE_SIZE);
+                 pc < (byte *)(ph[i].p_vaddr + delta + ph[i].p_memsz); pc += PAGE_SIZE)
+                (void)*pc;
+        }
+    }
 #endif
 #ifdef VMX86_SERVER
     if (os_in_vmkernel_userworld())
