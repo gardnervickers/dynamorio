@@ -2443,6 +2443,42 @@ reload_dynamorio(void **init_sp, app_pc conflict_start, app_pc conflict_end)
  * We assume that _start has already called relocate_dynamorio() for us and
  * that it is now safe to access globals.
  */
+#ifdef AARCH64
+/* DR steals x28 by default. Go keeps its goroutine pointer there, so in a Go
+ * executable nearly every block names x28 and pays to have it mangled, while
+ * C and Rust allocate callee-saved registers from x19 up and name x28 least.
+ * Steal x23 instead when the executable's code uses x28 as a base register
+ * more than twice as often as x23. The sample is every load or store with an
+ * unsigned immediate offset (whose Rn field is always a base register), so
+ * only the measured use decides, and one executable always gets the same
+ * register.
+ */
+static void
+privload_choose_stolen_reg(elf_loader_t *ld)
+{
+    extern uint steal_reg_for_executable;
+    uint64 x28 = 0, x23 = 0;
+    for (int i = 0; i < ld->ehdr->e_phnum; i++) {
+        ELF_PROGRAM_HEADER_TYPE *ph = &ld->phdrs[i];
+        if (ph->p_type != PT_LOAD || !TEST(PF_X, ph->p_flags))
+            continue;
+        const uint *pc = (const uint *)(ph->p_vaddr + ld->load_delta);
+        const uint *end = pc + ph->p_filesz / sizeof(uint);
+        for (; pc < end; pc++) {
+            uint w = *pc;
+            /* LDR/STR/LDRSW/PRFM (immediate, unsigned offset), 32 or 64 bits. */
+            if ((w & 0xbf000000) != 0xb9000000)
+                continue;
+            uint rn = (w >> 5) & 31;
+            x28 += rn == 28;
+            x23 += rn == 23;
+        }
+    }
+    if (x28 > 2 * x23)
+        steal_reg_for_executable = 23;
+}
+#endif
+
 void
 privload_early_inject(void **sp, byte *old_libdr_base, size_t old_libdr_size)
 {
@@ -2601,6 +2637,9 @@ privload_early_inject(void **sp, byte *old_libdr_base, size_t old_libdr_size)
              "Failed to load application.  "
              "Check path and architecture.");
     ASSERT(is_elf_so_header(exe_map, 0));
+#ifdef AARCH64
+    privload_choose_stolen_reg(&exe_ld);
+#endif
     /* For SYS_execveat of an fd or a dirfd-relative path, the parent passed the
      * app as a /proc/self/fd/ path of an fd it made survive the exec, which we
      * no longer need now that the app is mapped, followed by the kernel's name for

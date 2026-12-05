@@ -699,6 +699,11 @@ _Static_assert(offsetof(local_state_extended_t, table_space) == sizeof(spill_sta
 #endif
 
 /* arch-specific initializations */
+#ifdef AARCH64
+/* Set by early injection from the executable's register use; 0 keeps the option. */
+uint steal_reg_for_executable;
+#endif
+
 void
 d_r_arch_init(void)
 {
@@ -767,7 +772,12 @@ d_r_arch_init(void)
     ASSERT(syscall_method != SYSCALL_METHOD_UNINITIALIZED);
 #endif
 
-#ifdef AARCHXX
+#ifdef AARCH64
+    dr_reg_stolen = DR_REG_R0 +
+        (steal_reg_for_executable != 0 ? steal_reg_for_executable
+                                       : DYNAMO_OPTION(steal_reg));
+    ASSERT(dr_reg_stolen >= DR_REG_STOLEN_MIN && dr_reg_stolen <= DR_REG_STOLEN_MAX);
+#elif defined(AARCHXX)
     dr_reg_stolen = DR_REG_R0 + DYNAMO_OPTION(steal_reg);
     ASSERT(dr_reg_stolen >= DR_REG_STOLEN_MIN && dr_reg_stolen <= DR_REG_STOLEN_MAX);
 #elif defined(RISCV64)
