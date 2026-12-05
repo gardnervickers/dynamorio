@@ -938,8 +938,18 @@ instr_opcode_valid_inline(instr_t *instr)
 {
     return instr->opcode != OP_INVALID && instr->opcode != OP_UNDECODED;
 }
+
+static inline void
+instr_set_operands_valid_inline(instr_t *instr, bool valid)
+{
+    if (valid)
+        instr->flags |= INSTR_OPERANDS_VALID;
+    else
+        instr->flags &= ~INSTR_OPERANDS_VALID;
+}
 #    define instr_get_opcode instr_get_opcode_inline
 #    define instr_opcode_valid instr_opcode_valid_inline
+#    define instr_set_operands_valid instr_set_operands_valid_inline
 
 #    ifdef AARCH64
 /* One switch classifies a control transfer, as the four _arch predicates do. */
@@ -1007,6 +1017,18 @@ instr_is_call_inline(instr_t *instr)
 {
     return TEST(INSTR_CTI_CALL, instr_cti_class(instr));
 }
+
+/* As instr_is_exit_cti(): never decodes (valid operands imply a valid opcode). */
+static inline bool
+instr_is_exit_cti_inline(instr_t *instr)
+{
+    if (!instr_operands_valid(instr) || instr_is_meta(instr))
+        return false;
+    if (TESTANY(INSTR_CTI_UBR | INSTR_CTI_CBR, instr_cti_class(instr)))
+        return opnd_is_pc(instr_get_target(instr));
+    return false;
+}
+#        define instr_is_exit_cti instr_is_exit_cti_inline
 #        define instr_is_cti instr_is_cti_inline
 #        define instr_is_cbr instr_is_cbr_inline
 #        define instr_is_ubr instr_is_ubr_inline

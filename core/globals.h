@@ -1092,6 +1092,21 @@ struct _dcontext_t {
  */
 #define GLOBAL_DCONTEXT ((dcontext_t *)PTR_UINT_MINUS_1)
 
+/* Every instr_t a thread creates asks for its isa mode: answer a thread's own
+ * dcontext inline and leave the rest to the exported routine.
+ */
+#if !defined(STANDALONE_DECODER) && !defined(DR_ISA_MODE_OUT_OF_LINE)
+static inline dr_isa_mode_t
+dr_get_isa_mode_inline(void *drcontext)
+{
+    dcontext_t *dcontext = (dcontext_t *)drcontext;
+    if (dcontext != NULL && dcontext != GLOBAL_DCONTEXT)
+        return dcontext->isa_mode;
+    return (dr_get_isa_mode)(drcontext);
+}
+#    define dr_get_isa_mode dr_get_isa_mode_inline
+#endif
+
 /* FIXME: why do we need to force the inline for this simple function? */
 static INLINE_FORCED priv_mcontext_t *
 get_mcontext(dcontext_t *dcontext)

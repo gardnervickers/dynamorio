@@ -37,6 +37,7 @@
 
 /* decode_shared.c -- shared decoding data */
 
+#define DR_ISA_MODE_OUT_OF_LINE 1
 #include "../globals.h"
 #include "arch.h"
 #include "instr.h"
