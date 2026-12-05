@@ -1051,6 +1051,72 @@ mangle_syscall(dcontext_t *dcontext, instrlist_t *ilist, uint flags, instr_t *in
         return;
     }
 
+#    if defined(LINUX) && defined(AARCH64)
+    bool check_number = false;
+    if (dcontext != GLOBAL_DCONTEXT && dcontext->syscall_check_pc != NULL &&
+        dcontext->syscall_check_pc == instr_get_raw_bits(instr)) {
+        /* bb building ended this block at a syscall whose number x8 holds only at
+         * run time.  Run it here if the number is ignorable; else leave for
+         * d_r_dispatch() exactly as a block ending in a non-ignorable syscall
+         * does, at the same block boundary, so the client counts the same blocks:
+         *     str x0, x1 to TLS
+         *     lsr x1, x8, #9 ; cbnz x1, slow       (no flags written)
+         *     x1 = bitmap ; lsr x0, x8, #6 ; ldr x1, [x1, x0, lsl #3]
+         *     lsr x1, x1, x8 ; tbz x1, #0, slow
+         *     restore x0, x1 ; b fast
+         *   slow:
+         *     restore x0, x1 ; b <syscall + 4>     (exit: LINK_NI_SYSCALL)
+         *   fast:
+         *     ...signal barrier and syscall below
+         */
+        instr_t *slow = INSTR_CREATE_label(dcontext);
+        instr_t *fast = INSTR_CREATE_label(dcontext);
+        instr_t *exit;
+        opnd_t x0 = opnd_create_reg(DR_REG_X0), x1 = opnd_create_reg(DR_REG_X1);
+        opnd_t x8 = opnd_create_reg(DR_REG_X8);
+        check_number = true;
+        dcontext->syscall_check_pc = NULL;
+        PRE(ilist, instr, instr_create_save_to_tls(dcontext, DR_REG_X0, TLS_REG0_SLOT));
+        PRE(ilist, instr, instr_create_save_to_tls(dcontext, DR_REG_X1, TLS_REG1_SLOT));
+        PRE(ilist, instr,
+            instr_create_1dst_3src(dcontext, OP_ubfm, x1, x8, OPND_CREATE_INT(9),
+                                   OPND_CREATE_INT(63)));
+        PRE(ilist, instr, INSTR_CREATE_cbnz(dcontext, opnd_create_instr(slow), x1));
+        insert_mov_immed_ptrsz(dcontext, (ptr_int_t)ignorable_syscall_bitmap(), x1, ilist,
+                               instr, NULL, NULL);
+        PRE(ilist, instr,
+            instr_create_1dst_3src(dcontext, OP_ubfm, x0, x8, OPND_CREATE_INT(6),
+                                   OPND_CREATE_INT(63)));
+        PRE(ilist, instr,
+            INSTR_CREATE_ldr(dcontext, x1,
+                             opnd_create_base_disp_aarch64(DR_REG_X1, DR_REG_X0,
+                                                           DR_EXTEND_UXTX, true, 0, 0,
+                                                           OPSZ_8)));
+        PRE(ilist, instr, instr_create_1dst_2src(dcontext, OP_lsrv, x1, x1, x8));
+        PRE(ilist, instr,
+            INSTR_CREATE_tbz(dcontext, opnd_create_instr(slow), x1, OPND_CREATE_INT(0)));
+        PRE(ilist, instr,
+            instr_create_restore_from_tls(dcontext, DR_REG_X0, TLS_REG0_SLOT));
+        PRE(ilist, instr,
+            instr_create_restore_from_tls(dcontext, DR_REG_X1, TLS_REG1_SLOT));
+        PRE(ilist, instr, XINST_CREATE_jump(dcontext, opnd_create_instr(fast)));
+        PRE(ilist, instr, slow);
+        PRE(ilist, instr,
+            instr_create_restore_from_tls(dcontext, DR_REG_X0, TLS_REG0_SLOT));
+        PRE(ilist, instr,
+            instr_create_restore_from_tls(dcontext, DR_REG_X1, TLS_REG1_SLOT));
+        /* Not meta, like the signal barrier's exit below. */
+        exit = XINST_CREATE_jump(
+            dcontext,
+            opnd_create_pc(instr_get_raw_bits(instr) + instr_length(dcontext, instr)));
+        instr_exit_branch_set_type(exit,
+                                   LINK_DIRECT | LINK_JMP | LINK_NI_SYSCALL |
+                                       LINK_NI_SYSCALL_INT);
+        instrlist_preinsert(ilist, instr, exit);
+        PRE(ilist, instr, fast);
+    }
+#    endif
+
 #    ifdef AARCH64
     /* A system call inlined in the cache never reaches pre_system_call(), which
      * clears the -ldstex2cas reservation as the kernel's return clears the
@@ -1085,7 +1151,8 @@ mangle_syscall(dcontext_t *dcontext, instrlist_t *ilist, uint flags, instr_t *in
     PRE(ilist, instr, skip_exit);
 
     if (does_syscall_ret_to_callsite() &&
-        sysnum_is_not_restartable(ilist_find_sysnum(ilist, instr))) {
+        (IF_LINUX_ELSE(IF_AARCH64_ELSE(check_number, false), false) ||
+         sysnum_is_not_restartable(ilist_find_sysnum(ilist, instr)))) {
         /* i#1216: we insert a nop instr right after inlined non-auto-restart
          * syscall to make it a safe point for suspending.
          */

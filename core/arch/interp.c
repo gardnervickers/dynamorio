@@ -128,6 +128,19 @@ DECLARE_NEVERPROT_VAR(uint debug_bb_count, 0);
 #endif
 
 /* initialization */
+#if defined(LINUX) && defined(AARCH64)
+/* Bit n is set when syscall n is ignorable; read by the test that
+ * -check_unknown_syscalls puts in the cache (mangle_syscall()).
+ */
+static uint64 ignorable_syscalls[SYSCALL_CHECK_LIMIT / 64];
+
+const uint64 *
+ignorable_syscall_bitmap(void)
+{
+    return ignorable_syscalls;
+}
+#endif
+
 void
 interp_init()
 {
@@ -135,6 +148,12 @@ interp_init()
         bbdump_file = open_log_file("bbs", NULL, 0);
         ASSERT(bbdump_file != INVALID_FILE);
     }
+#if defined(LINUX) && defined(AARCH64)
+    for (int num = 0; num < SYSCALL_CHECK_LIMIT; num++) {
+        if (ignorable_system_call(num, NULL, NULL))
+            ignorable_syscalls[num / 64] |= (uint64)1 << (num % 64);
+    }
+#endif
 }
 
 #ifdef CUSTOM_TRACES_RET_REMOVAL
@@ -2394,6 +2413,19 @@ bb_process_syscall(dcontext_t *dcontext, build_bb_t *bb)
         optimizable_system_call(sysnum)) {
         bb_process_shared_syscall(dcontext, bb, sysnum);
         return false;
+    }
+#endif
+#if defined(LINUX) && defined(AARCH64)
+    /* A run-time number: test it in the cache (mangle_syscall()).  Not for a block
+     * that starts at the syscall, which is where the test's own slow path and
+     * the signal barrier send a thread that must not run it in the cache.
+     */
+    if (sysnum == -1 && DYNAMO_OPTION(check_unknown_syscalls) &&
+        DYNAMO_OPTION(ignore_syscalls) && !instrument_has_syscall_filter() && instr_get_opcode(bb->instr) == OP_svc &&
+        bb->instr_start != bb->start_pc && dcontext != GLOBAL_DCONTEXT) {
+        BBPRINT(bb, 3, "syscall number set at run time: testing it in the cache\n");
+        dcontext->syscall_check_pc = bb->instr_start;
+        return false; /* end bb after the syscall */
     }
 #endif
 

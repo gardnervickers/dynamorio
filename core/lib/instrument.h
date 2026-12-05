@@ -131,6 +131,9 @@ instrument_module_unload(module_data_t *data);
 /* returns whether this sysnum should be intercepted */
 bool
 instrument_filter_syscall(dcontext_t *dcontext, int sysnum);
+/* returns whether any client filters syscalls */
+bool
+instrument_has_syscall_filter(void);
 /* returns whether this syscall should execute */
 bool
 instrument_pre_syscall(dcontext_t *dcontext, int sysnum);

@@ -1800,6 +1800,13 @@ add_patch_entry(patch_list_t *patch, instr_t *instr, ushort patch_flags,
 
 #define OPND_TLS_FIELD_SZ(offs, sz) opnd_create_sized_tls_slot(os_tls_offset(offs), sz)
 
+#if defined(LINUX) && defined(AARCH64)
+/* -check_unknown_syscalls tests numbers below this against a bitmap. */
+#    define SYSCALL_CHECK_LIMIT 512
+const uint64 *
+ignorable_syscall_bitmap(void);
+#endif
+
 #define SAVE_TO_TLS(dc, reg, offs) instr_create_save_to_tls(dc, reg, offs)
 #define RESTORE_FROM_TLS(dc, reg, offs) instr_create_restore_from_tls(dc, reg, offs)
 

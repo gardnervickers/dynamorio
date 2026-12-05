@@ -1849,6 +1849,14 @@ OPTION_DEFAULT(bool, ignore_syscalls, IF_WINDOWS_ELSE(false, true),
 /* Whether we inline ignoreable syscalls inside of bbs (xref PR 307284) */
 OPTION_DEFAULT(bool, inline_ignored_syscalls, true,
                "inline ignored system calls in the middle of bbs")
+/* A block whose syscall number is set at run time (Go's syscall.Syscall, musl's
+ * cancellable calls, libc's syscall()) runs the syscall in the cache when an
+ * in-cache test finds the number ignorable, and leaves for d_r_dispatch() as a
+ * non-ignorable syscall otherwise.  Linux AArch64 only.
+ */
+OPTION_DEFAULT_INTERNAL(bool, check_unknown_syscalls, IF_AARCH64_ELSE(true, false),
+                        "test run-time syscall numbers against the ignorable set "
+                        "in the cache")
 #ifdef LINUX
 OPTION_DEFAULT(bool, hook_vsyscall, true, "hook vdso vsyscall if possible")
 /* PR 356503: workaround to allow clients to make syscalls */

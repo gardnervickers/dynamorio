@@ -2071,6 +2071,12 @@ instrument_filter_syscall(dcontext_t *dcontext, int sysnum)
     return ret;
 }
 
+bool
+instrument_has_syscall_filter(void)
+{
+    return filter_syscall_callbacks.num > 0;
+}
+
 /* returns whether this syscall should execute */
 bool
 instrument_pre_syscall(dcontext_t *dcontext, int sysnum)
