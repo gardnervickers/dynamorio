@@ -5713,6 +5713,10 @@ if (UNIX)
       torunonly(linux.a64_code_copy_wx_hwcc linux.a64_code_copy_wx
         linux/a64_code_copy_wx.c "" "")
       set(linux.a64_code_copy_wx_hwcc_expectbase "a64_code_copy_wx")
+      # Seedbox's options: shared blocks, no traces, application IC IVAU.
+      tobuild_ops(linux.a64_jit_patch_sites linux/a64_jit_patch_sites.c
+        "-opt_speed -disable_traces -no_hw_cache_consistency -fake_ctr_dic -shared_ignorable_syscall_bbs" "")
+      link_with_pthread(linux.a64_jit_patch_sites)
     endif ()
   endif ()
 

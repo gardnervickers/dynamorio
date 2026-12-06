@@ -73,6 +73,45 @@
  * next app pc: that abandoned this flush, and when the thread entered DR for a
  * syscall it skipped the syscall.
  */
+/* Whether [start, end) holds no code that a flush would have to remove, so that
+ * the invalidation needs no synchall. A JIT that patches code it has already
+ * invalidated (a collector fixing the immediates of moved objects, site by site)
+ * mostly finds pages an earlier flush emptied. Only when every fragment is shared
+ * and fine-grained (no traces, no coarse units, no thread-private blocks):
+ * - With thread_initexit_lock no flush is between its stages: every shared
+ *   fragment is on its pages' area lists or awaits deletion.
+ * - With bb_building_lock no block for the cache is between reading application
+ *   code and publishing its fragment (dispatch.c, dr_prepopulate_cache()); a build
+ *   that starts later reads after the writer's cache maintenance.
+ * - Then a published fragment covering any of [start, end) has an area there, and
+ *   none waits for deletion (a thread may still run in one) or copies the code
+ *   (rseq). With no fragment there is no link, IBL entry or last_exit to fix.
+ * Either lock being held sends the flush down the full path.
+ */
+static bool
+icache_flush_is_empty(app_pc start, app_pc end)
+{
+    bool empty = false;
+    if (!DYNAMO_OPTION(shared_bbs) || !DYNAMO_OPTION(disable_traces) ||
+        DYNAMO_OPTION(coarse_units) || !DYNAMO_OPTION(shared_ignorable_syscall_bbs) ||
+        !USE_BB_BUILDING_LOCK() || fragment_private_created())
+        return false;
+    if (!d_r_mutex_trylock(&thread_initexit_lock))
+        return false;
+    if (d_r_mutex_trylock(&bb_building_lock)) {
+        empty = !vm_area_shared_deletion_pending() &&
+            !thread_vm_area_overlap(GLOBAL_DCONTEXT, start, end) &&
+#    ifdef LINUX
+            (d_r_rseq_areas == NULL || !vmvector_overlap(d_r_rseq_areas, start, end)) &&
+#    endif
+            /* A private fragment created since the first test. */
+            !fragment_private_created();
+        d_r_mutex_unlock(&bb_building_lock);
+    }
+    d_r_mutex_unlock(&thread_initexit_lock);
+    return empty;
+}
+
 static void
 flush_pending_icache_lines(dcontext_t *dcontext)
 {
@@ -82,6 +121,10 @@ flush_pending_icache_lines(dcontext_t *dcontext)
         return;
     dcontext->icache_pending_start = NULL;
     dcontext->icache_pending_end = NULL;
+    if (icache_flush_is_empty(start, end)) {
+        STATS_INC(num_icache_flushes_empty);
+        return;
+    }
     flush_fragments_from_region(dcontext, start, end - start, true,
                                 THREAD_SYNCH_NO_LOCKS_NO_XFER,
                                 NULL /*flush_completion_callback*/, NULL /*user_data*/);

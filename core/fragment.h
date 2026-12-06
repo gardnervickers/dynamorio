@@ -661,6 +661,10 @@ void
 fragment_fork_init(dcontext_t *dcontext);
 #endif
 
+/* Whether any thread-private fragment has ever been created. */
+bool
+fragment_private_created(void);
+
 fragment_t *
 fragment_create(dcontext_t *dcontext, app_pc tag, int body_size, int direct_exits,
                 int indirect_exits, int exits_size, uint flags);
