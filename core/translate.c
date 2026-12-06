@@ -1048,10 +1048,21 @@ recreate_app_state_from_info(dcontext_t *tdcontext, const translation_info_t *in
                 if (info->translation[i].app != NULL)
                     break;
             }
-            ASSERT(i < info->num_entries);
             if (i < info->num_entries)
                 answer = info->translation[i].app;
-            ;
+            else {
+                /* A client's cold tail (DR_NOTE_COLD_TAIL) follows the body's
+                 * last exit: no application instruction comes after it. Answer
+                 * the block's first translated pc, as a pc only.
+                 */
+                for (i = 0; i < info->num_entries; i++) {
+                    if (info->translation[i].app != NULL)
+                        break;
+                }
+                ASSERT(i < info->num_entries);
+                if (i < info->num_entries)
+                    answer = info->translation[i].app;
+            }
             ASSERT(answer != NULL);
         }
     }
@@ -1103,11 +1114,18 @@ recreate_app_state_from_ilist(dcontext_t *tdcontext, instrlist_t *ilist, byte *s
      */
     prev_ok = NULL;
     prev_bytes = NULL;
+    /* Past a client's DR_NOTE_COLD_TAIL label: no application instruction
+     * follows, and the tail resumes the block from its start.
+     */
+    bool in_cold_tail = false;
 
     translate_walk_init(&walk, start_cache, end_cache, mc);
 
     for (inst = instrlist_first(ilist); inst; inst = instr_get_next(inst)) {
         int len = instr_length(tdcontext, inst);
+
+        if (instr_is_label(inst) && instr_get_note(inst) == (void *)DR_NOTE_COLD_TAIL)
+            in_cold_tail = true;
 
         /* All we care about is that we are not going to skip over a
          * bundle of app instructions.
@@ -1204,7 +1222,7 @@ recreate_app_state_from_ilist(dcontext_t *tdcontext, instrlist_t *ilist, byte *s
                                       "field and handle fault!");
                     }
                 });
-                if (prev_ok == NULL) {
+                if (prev_ok == NULL || in_cold_tail) {
                     answer = start_app;
                     LOG(THREAD_GET, LOG_INTERP, 2,
                         "recreate_app -- WARNING: guessing start pc " PFX "\n", answer);

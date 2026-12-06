@@ -216,6 +216,10 @@ typedef struct {
     bool native_exec;              /* replace cur ilist with a native_exec version */
     bool native_call;              /* the gateway is a call */
     instrlist_t **unmangled_ilist; /* PR 299808: clone ilist pre-mangling */
+    /* The client's DR_NOTE_COLD_TAIL label, or NULL: the block's final exit goes
+     * before it, and the end-of-block rules apply to the instruction before it.
+     */
+    instr_t *cold_tail;
 
     /* internal usage only */
     bool full_decode;   /* decode every instruction into a separate instr_t? */
@@ -3076,10 +3080,11 @@ instr_will_be_exit_cti(instr_t *inst)
             IF_WINDOWS(&&!instr_is_wow64_syscall(inst)));
 }
 
-/* PR 215217: check syscall restrictions */
+/* PR 215217: check syscall restrictions. `last` is the block's last instruction
+ * before any cold tail.
+ */
 static bool
-client_check_syscall(instrlist_t *ilist, instr_t *inst, bool *found_syscall,
-                     bool *found_int)
+client_check_syscall(instr_t *last, instr_t *inst, bool *found_syscall, bool *found_int)
 {
     int op_int = IF_X86_ELSE(OP_int, IF_RISCV64_ELSE(OP_ecall, OP_svc));
     /* We do consider the wow64 call* a syscall here (it is both
@@ -3107,7 +3112,7 @@ client_check_syscall(instrlist_t *ilist, instr_t *inst, bool *found_syscall,
              * check below but we leave it in place in case we add
              * other flags in future
              */
-            if (inst != instrlist_last(ilist)) {
+            if (inst != last) {
                 CLIENT_ASSERT(false, "a syscall or interrupt must terminate the block");
                 return false;
             }
@@ -3117,6 +3122,28 @@ client_check_syscall(instrlist_t *ilist, instr_t *inst, bool *found_syscall,
         }
     }
     return true;
+}
+
+/* Ends the block's body with `exit`: at the end of the list, or before a cold tail. */
+static void
+bb_add_final_exit(build_bb_t *bb, instr_t *exit)
+{
+    if (bb->cold_tail != NULL)
+        instrlist_preinsert(bb->ilist, bb->cold_tail, exit);
+    else
+        instrlist_append(bb->ilist, exit);
+}
+
+/* The DR_NOTE_COLD_TAIL label after the last application instruction, or NULL. */
+static instr_t *
+find_cold_tail(instrlist_t *ilist)
+{
+    for (instr_t *inst = instrlist_last(ilist); inst != NULL && !instr_is_app(inst);
+         inst = instr_get_prev(inst)) {
+        if (instr_is_label(inst) && instr_get_note(inst) == (void *)DR_NOTE_COLD_TAIL)
+            return inst;
+    }
+    return NULL;
 }
 
 /* Pass bb to client, and afterward check for criteria we require and rescan for
@@ -3137,7 +3164,9 @@ client_process_bb(dcontext_t *dcontext, build_bb_t *bb)
     instr_t *annotation_label = NULL;
 #endif
     instr_t *last_app_instr = NULL;
+    instr_t *body_last;
 
+    bb->cold_tail = NULL;
     /* This routine is called by more than just bb builder, also used
      * for recreating state, so only call if caller requested it
      * (usually that coincides w/ bb->app_interp being set, but not
@@ -3197,6 +3226,24 @@ client_process_bb(dcontext_t *dcontext, build_bb_t *bb)
 
     bb->post_client = true;
 
+    /* A cold tail ends the block's body: the rules below apply to the instruction
+     * before it, and the final exit goes before it (build_bb_ilist()).
+     */
+    bb->cold_tail = find_cold_tail(bb->ilist);
+    body_last = bb->cold_tail == NULL ? instrlist_last(bb->ilist)
+                                      : instr_get_prev(bb->cold_tail);
+    if (bb->cold_tail != NULL) {
+        /* Code follows the body's final exit: decode_fragment() and coarse units
+         * cannot handle it, as for any client code after a cti.
+         */
+        if (TEST(FRAG_COARSE_GRAIN, bb->flags)) {
+            bb->flags &= ~FRAG_COARSE_GRAIN;
+            STATS_INC(coarse_prevent_client);
+        }
+        bb->flags |= FRAG_CANNOT_BE_TRACE;
+        CLIENT_ASSERT(body_last != NULL, "a cold tail needs a block before it");
+    }
+
     /* FIXME: instrumentor may totally mess us up -- our flags
      * or syscall info might be wrong.  xref PR 215217
      */
@@ -3228,13 +3275,13 @@ client_process_bb(dcontext_t *dcontext, build_bb_t *bb)
     bb->exit_target = NULL;
     bb->exit_type = 0;
 
-    /* N.B.: we're walking backward */
-    for (inst = instrlist_last(bb->ilist); inst != NULL; inst = instr_get_prev(inst)) {
+    /* N.B.: we're walking backward, from the end of the body */
+    for (inst = body_last; inst != NULL; inst = instr_get_prev(inst)) {
 
         if (!instr_opcode_valid(inst))
             continue;
 
-        if (instr_is_cti(inst) && inst != instrlist_last(bb->ilist)) {
+        if (instr_is_cti(inst) && inst != body_last) {
             /* PR 213005: coarse_units can't handle added ctis (meta or not)
              * since decode_fragment(), used for state recreation, can't
              * distinguish from exit cti.
@@ -3317,12 +3364,12 @@ client_process_bb(dcontext_t *dcontext, build_bb_t *bb)
                 /* non-syscall int */
                 bb_process_interrupt(dcontext, bb);
             }
-            if (inst != instrlist_last(bb->ilist))
+            if (inst != body_last)
                 bb->instr = tmp;
         }
 
         /* ensure syscall/int2b terminates block */
-        client_check_syscall(bb->ilist, inst, &found_syscall, &found_int);
+        client_check_syscall(body_last, inst, &found_syscall, &found_int);
 
         if (instr_will_be_exit_cti(inst)) {
 
@@ -3351,7 +3398,7 @@ client_process_bb(dcontext_t *dcontext, build_bb_t *bb)
                     /* conditional OP_bl needs the cbr code below */
                     IF_ARM(&&!instr_is_cbr(inst))) {
                     CLIENT_ASSERT(instr_is_near_ubr(inst) ||
-                                      inst == instrlist_last(bb->ilist) ||
+                                      inst == body_last ||
                                       /* for elision we assume calls are followed
                                        * by their callee target code
                                        */
@@ -3366,7 +3413,7 @@ client_process_bb(dcontext_t *dcontext, build_bb_t *bb)
                            instr_is_far_cti(inst)
                                IF_ARM(/* mode-switch direct is treated as indirect */
                                       || instr_get_opcode(inst) == OP_blx)) {
-                    CLIENT_ASSERT(inst == instrlist_last(bb->ilist),
+                    CLIENT_ASSERT(inst == body_last,
                                   "an exit mbr or far cti must terminate the block");
                     bb->exit_type = instr_branch_type(inst);
 #ifdef ARM
@@ -3380,7 +3427,7 @@ client_process_bb(dcontext_t *dcontext, build_bb_t *bb)
                                         DEFAULT_IBL_BB(), bb->ibl_branch_type);
                 } else {
                     ASSERT(instr_is_cbr(inst));
-                    CLIENT_ASSERT(inst == instrlist_last(bb->ilist),
+                    CLIENT_ASSERT(inst == body_last,
                                   "an exit cbr must terminate the block");
                     /* A null exit target specifies a cbr (see below). */
                     bb->exit_target = NULL;
@@ -3391,7 +3438,7 @@ client_process_bb(dcontext_t *dcontext, build_bb_t *bb)
                 /* since we're walking backward, at the first exit cti
                  * we can check for post-cti code
                  */
-                if (inst != instrlist_last(bb->ilist)) {
+                if (inst != body_last) {
                     if (TEST(FRAG_COARSE_GRAIN, bb->flags)) {
                         /* PR 213005: coarse can't handle code beyond ctis */
                         bb->flags &= ~FRAG_COARSE_GRAIN;
@@ -4630,8 +4677,10 @@ build_bb_ilist(dcontext_t *dcontext, build_bb_t *bb)
     /* i#620: provide API to set fall-through and retaddr targets at end of bb */
     if (instrlist_get_return_target(bb->ilist) != NULL ||
         instrlist_get_fall_through_target(bb->ilist) != NULL) {
-        CLIENT_ASSERT(instr_is_cbr(instrlist_last(bb->ilist)) ||
-                          instr_is_call(instrlist_last(bb->ilist)),
+        DEBUG_DECLARE(instr_t *body_last = bb->cold_tail == NULL
+                              ? instrlist_last(bb->ilist)
+                              : instr_get_prev(bb->cold_tail);)
+        CLIENT_ASSERT(instr_is_cbr(body_last) || instr_is_call(body_last),
                       "instr_set_return_target/instr_set_fall_through_target"
                       " can only be used in a bb ending with call/cbr");
         /* the bb cannot be added to a trace */
@@ -4818,7 +4867,7 @@ build_bb_ilist(dcontext_t *dcontext, build_bb_t *bb)
             bb->exit_type, bb->exit_target);
         instr_exit_branch_set_type(exit_instr, bb->exit_type);
 
-        instrlist_append(bb->ilist, exit_instr);
+        bb_add_final_exit(bb, exit_instr);
 #ifdef ARM
         if (bb->svc_pred != DR_PRED_NONE) {
             /* we have a conditional syscall, add predicate to current exit */
@@ -4829,7 +4878,7 @@ build_bb_ilist(dcontext_t *dcontext, build_bb_t *bb)
                 instr_set_translation(exit_instr, bb->cur_pc);
             instr_set_our_mangling(exit_instr, true);
             instr_exit_branch_set_type(exit_instr, LINK_DIRECT | LINK_JMP);
-            instrlist_append(bb->ilist, exit_instr);
+            bb_add_final_exit(bb, exit_instr);
             /* XXX i#1734: instr svc.cc will be deleted later in mangle_syscall,
              * so we need reset encode state to avoid holding a dangling pointer.
              */
@@ -7572,7 +7621,8 @@ mangle_trace(dcontext_t *dcontext, instrlist_t *ilist, monitor_data_t *md)
 
         /* Ensure non-ignorable syscall/int2b terminates trace */
         if (md->pass_to_client &&
-            !client_check_syscall(ilist, inst, &found_syscall, &found_int))
+            !client_check_syscall(instrlist_last(ilist), inst, &found_syscall,
+                                  &found_int))
             return false;
 
         /* Clients should not add new source code regions, which would mess us up
