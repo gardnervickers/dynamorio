@@ -1553,8 +1553,8 @@ ibl_lookup_target(dcontext_t *tdcontext, priv_mcontext_t *mcontext)
 /* Also see NOTEs at recreate_app_state() about lock usage, and lack of full stack
  * translation. */
 static recreate_success_t
-recreate_app_state_internal(dcontext_t *tdcontext, priv_mcontext_t *mcontext,
-                            bool just_pc, fragment_t *owning_f, bool restore_memory)
+recreate_app_state_from_fragment(dcontext_t *tdcontext, priv_mcontext_t *mcontext,
+                                 bool just_pc, fragment_t *owning_f, bool restore_memory)
 {
     recreate_success_t res = (just_pc ? RECREATE_SUCCESS_PC : RECREATE_SUCCESS_STATE);
 #ifdef AARCH64
@@ -1949,6 +1949,30 @@ recreate_app_state_internal(dcontext_t *tdcontext, priv_mcontext_t *mcontext,
         /* handle any other cases, in DR etc. */
         return RECREATE_FAILURE;
     }
+}
+
+static recreate_success_t
+recreate_app_state_internal(dcontext_t *tdcontext, priv_mcontext_t *mcontext,
+                            bool just_pc, fragment_t *owning_f, bool restore_memory)
+{
+    /* Translating another thread rebuilds its fragment in its heap, and the IR
+     * routines that decode an instr in place with no dcontext passed in (as a
+     * client's queries of its own raw meta instrs do) must then allocate from that
+     * heap too, which frees the whole ilist: see instr_implicit_dcontext().
+     */
+    dcontext_t *dcontext = get_thread_private_dcontext();
+    dcontext_t *prev_owner = NULL;
+    bool other = dcontext != NULL && dcontext != GLOBAL_DCONTEXT && dcontext != tdcontext;
+    recreate_success_t res;
+    if (other) {
+        prev_owner = dcontext->ir_owner;
+        dcontext->ir_owner = tdcontext;
+    }
+    res = recreate_app_state_from_fragment(tdcontext, mcontext, just_pc, owning_f,
+                                           restore_memory);
+    if (other)
+        dcontext->ir_owner = prev_owner;
+    return res;
 }
 
 /* Assumes that pc is a pc_recreatable place (i.e. in_fcache(), though could do
