@@ -2426,10 +2426,13 @@ OPTION_DEFAULT_INTERNAL(bool, xl8_code_copy, true,
  * regions used to be whole executable areas, so a line of a JIT's code cache took all
  * of the cache's fragments with it, and every flush cost more as the cache grew.
  * Instead, a region of code other than an unmodified image covers at most this many
- * bytes, aligned to it: a power of 2, rounded up to a page (a block crossing a
- * boundary is on both lists).  0 keeps whole executable areas.
+ * bytes, aligned to it: a power of 2 of at least 256 bytes, which can be less than
+ * a page (a block crossing a boundary is on both lists).  A JIT patching one site
+ * then takes only the blocks within that much of it, not the whole page's: fewer
+ * rebuilds, and more of its flushes find nothing to delete.  0 keeps whole
+ * executable areas.
  */
-OPTION_DEFAULT_INTERNAL(uint_size, sw_flush_granule, 4 * 1024,
+OPTION_DEFAULT_INTERNAL(uint_size, sw_flush_granule, 1024,
                         "without -hw_cache_consistency, the most code a fragment list "
                         "covers outside unmodified images")
 /* i#698: our fpu state xl8 is a perf hit for some apps */
