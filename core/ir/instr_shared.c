@@ -199,6 +199,25 @@ instr_init(void *drcontext, instr_t *instr)
 #endif
 }
 
+/* The dcontext an IR routine that has none passed in allocates with when it
+ * decodes or encodes an instr in place: the current thread's, unless that thread
+ * is translating another thread's state, whose heap holds the rebuilt ilist and
+ * frees everything in it (recreate_app_state()).  A client's raw meta instrs
+ * (instr_build_bits()) reach such an ilist undecoded, and decoding one with the
+ * translating thread's heap would hand its operands to the other thread's free
+ * lists.
+ */
+dcontext_t *
+instr_implicit_dcontext(void)
+{
+    dcontext_t *dcontext = get_thread_private_dcontext();
+#if !defined(NOT_DYNAMORIO_CORE_PROPER) && !defined(STANDALONE_DECODER)
+    if (dcontext != NULL && dcontext != GLOBAL_DCONTEXT && dcontext->ir_owner != NULL)
+        return dcontext->ir_owner;
+#endif
+    return dcontext;
+}
+
 /* zeroes out the fields of instr */
 void
 instr_noalloc_init(void *drcontext, instr_noalloc_t *instr)
@@ -1085,7 +1104,7 @@ instr_get_eflags(instr_t *instr, dr_opnd_query_flags_t flags)
 {
     if ((instr->flags & INSTR_EFLAGS_VALID) == 0) {
         bool encoded = false;
-        dcontext_t *dcontext = get_thread_private_dcontext();
+        dcontext_t *dcontext = instr_implicit_dcontext();
         dr_isa_mode_t old_mode;
 #ifdef AARCH64
         /* The opcode determines the flags usage of nearly every AArch64
@@ -1634,7 +1653,7 @@ instr_expand(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr)
 bool
 instr_is_level_0(instr_t *instr)
 {
-    dcontext_t *dcontext = get_thread_private_dcontext();
+    dcontext_t *dcontext = instr_implicit_dcontext();
     dr_isa_mode_t old_mode;
     /* assume that if opcode is valid, is at Level 2, so not a bundle
      * do not expand meta-instrs -- FIXME: is that the right to do? */
@@ -1812,14 +1831,14 @@ instr_decode(dcontext_t *dcontext, instr_t *instr)
     }
 }
 
-/* Calls instr_decode() with the current dcontext.  Mostly useful as the slow
- * path for IR routines that get inlined.
+/* Calls instr_decode() with the current dcontext (instr_implicit_dcontext()).
+ * Mostly useful as the slow path for IR routines that get inlined.
  */
 NOINLINE /* rarely called */
     instr_t *
     instr_decode_with_current_dcontext(instr_t *instr)
 {
-    instr_decode(get_thread_private_dcontext(), instr);
+    instr_decode(instr_implicit_dcontext(), instr);
     return instr;
 }
 

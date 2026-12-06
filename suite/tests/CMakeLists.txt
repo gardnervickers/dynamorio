@@ -2736,6 +2736,12 @@ if (UNIX)
       torunonly_ci(client.syscall_flush_signal.private client.syscall_flush_signal
         client.syscall_flush_signal.dll client-interface/syscall_flush_signal.c
         "" "-enable_full_api" "")
+      # Another thread's suspension translates a thread in blocks that hold a
+      # client's raw (undecoded) meta instrs.
+      tobuild_ci(client.translate_raw_meta client-interface/translate_raw_meta.c
+        "" "" "")
+      link_with_pthread(client.translate_raw_meta)
+      use_DynamoRIO_extension(client.translate_raw_meta.dll drmgr)
     endif ()
     if (X64)
       tobuild_ci(client.mangle_suspend client-interface/mangle_suspend.c ""
