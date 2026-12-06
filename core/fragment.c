@@ -6339,11 +6339,16 @@ flush_fragments_thread_unlink(dcontext_t *dcontext, int thread_index,
     if (flush_size > 0) {
         /* unlink all frags in overlapping regions, and mark regions for deletion */
         tgt_pt->flush_queue_nonempty = true;
+        /* Unlinked exits still reach their targets until the batch ends, and the
+         * targets are not freed before every thread has left the cache.
+         */
+        machine_cache_sync_batch_begin();
 #ifdef DEBUG
         num_flushed +=
 #endif
             vm_area_unlink_fragments(tgt_dcontext, flush_base, flush_base + flush_size,
                                      0 _IF_DGCDIAG(written_pc));
+        machine_cache_sync_batch_end();
     }
 
     return false; /* false: syscalls remain unlinked until vm_area_flush_fragments */
@@ -6680,6 +6685,10 @@ flush_fragments_unlink_shared(dcontext_t *dcontext, app_pc base, size_t size,
          * back to flush_invalidate_ibl_shared_target to remove shared
          * fragments from private/shared ibl tables
          */
+        /* As in flush_fragments_thread_unlink(): one cache maintenance
+         * sequence for every unlinked exit.
+         */
+        machine_cache_sync_batch_begin();
         if (list == NULL) {
             shared_flushed =
                 vm_area_unlink_fragments(GLOBAL_DCONTEXT, base, base + size,
@@ -6688,6 +6697,7 @@ flush_fragments_unlink_shared(dcontext_t *dcontext, app_pc base, size_t size,
             shared_flushed = unlink_fragments_for_deletion(GLOBAL_DCONTEXT, list,
                                                            pending_delete_threads);
         }
+        machine_cache_sync_batch_end();
         if (DYNAMO_OPTION(shared_deletion))
             d_r_mutex_unlock(&shared_cache_flush_lock);
 

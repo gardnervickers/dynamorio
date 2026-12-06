@@ -87,6 +87,9 @@ dynamorio_clone(uint flags, byte *newsp, void *ptid, void *tls, void *ctid,
 void
 clear_icache(void *beg, void *end);
 
+void
+clear_icache_instrs(byte **pcs, uint count);
+
 bool
 get_cache_line_size(DR_PARAM_OUT size_t *dcache_line_size,
                     DR_PARAM_OUT size_t *icache_line_size);

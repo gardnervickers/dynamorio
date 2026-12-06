@@ -117,6 +117,29 @@ proc_get_architecture(void);
 void
 machine_cache_sync(void *pc_start, void *pc_end, bool flush_icache);
 
+#ifdef AARCH64
+/* Between begin and end, the calling thread's single-instruction cache
+ * maintenance (link and unlink patches) is collected and issued as one sequence
+ * at the outermost end.  Only for code where a thread that still fetches the old
+ * instruction for a while is as correct as one that fetches the new: a branch
+ * patched to its target or back to its stub.  A whole fragment's flush is never
+ * deferred: a stale fetch there would run another fragment's bytes.
+ */
+void
+machine_cache_sync_batch_begin(void);
+void
+machine_cache_sync_batch_begin_ranges(void);
+void
+machine_cache_sync_batch_end(void);
+#else
+#    define machine_cache_sync_batch_begin() \
+        do {                                 \
+        } while (0)
+#    define machine_cache_sync_batch_end() \
+        do {                               \
+        } while (0)
+#endif
+
 /*
  * This function is internal only.
  *

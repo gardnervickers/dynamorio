@@ -738,6 +738,11 @@ typedef struct {
  * if you add any pointers to data structures, make sure callback_setup()
  *   clears them to prevent stale pointers on callback return
  */
+#ifdef AARCH64
+/* Patched instructions one deferred cache maintenance sequence covers at most. */
+#    define ICACHE_BATCH_PCS 32
+#endif
+
 struct _dcontext_t {
     /* NOTE: For any field to survive across callback stack switches it must either
      * be indirected through a modular field or explicitly copied in
@@ -1084,6 +1089,16 @@ struct _dcontext_t {
      */
     app_pc icache_pending_start;
     app_pc icache_pending_end;
+    /* Single-instruction cache maintenance deferred by machine_cache_sync_batch_begin()
+     * (proc.c): the nesting depth and the patched instructions collected so far.
+     */
+    uint icache_batch_depth;
+    uint icache_batch_count;
+    /* Whether multi-line ranges join the batch too (emit_fragment_common() with no
+     * other thread).
+     */
+    bool icache_batch_ranges;
+    byte *icache_batch_pc[ICACHE_BATCH_PCS];
 #endif
 };
 

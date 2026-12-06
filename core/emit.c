@@ -779,6 +779,15 @@ emit_fragment_common(dcontext_t *dcontext, app_pc tag, instrlist_t *ilist, uint 
         fragment_record_translation_info(dcontext, f, ilist);
     }
 
+#ifdef AARCH64
+    /* With no other thread (and no clone in flight), nothing can run f, or follow
+     * a link into it, before this thread's next cache entry: f's own cache
+     * maintenance joins its links' in one sequence, issued before this returns.
+     */
+    bool batch_whole = d_r_get_num_threads() == 1 && uninit_thread_count == 0;
+    if (batch_whole)
+        machine_cache_sync_batch_begin_ranges();
+#endif
     /* if necessary, i-cache sync */
     machine_cache_sync((void *)f->start_pc, (void *)(f->start_pc + f->size), true);
 
@@ -824,6 +833,10 @@ emit_fragment_common(dcontext_t *dcontext, app_pc tag, instrlist_t *ilist, uint 
         SHARED_RECURSIVE_LOCK(release, change_linking_lock);
 
     SELF_PROTECT_CACHE(dcontext, NULL, READONLY);
+#ifdef AARCH64
+    if (batch_whole)
+        machine_cache_sync_batch_end();
+#endif
 
     KSTOP(emit);
     return f;

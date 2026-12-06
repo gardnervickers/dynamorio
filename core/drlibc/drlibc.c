@@ -160,16 +160,58 @@ get_cache_info(DR_PARAM_OUT size_t *dcache_line_size,
 }
 #    endif /*DR_HOST_NOT_TARGET*/
 
+#    ifndef DR_HOST_NOT_TARGET
+static size_t dcache_line_size = 0;
+static size_t icache_line_size = 0;
+static bool d_to_i_coherent = 0;
+static bool i_to_d_coherent = 0;
+#    endif
+
+/* Cache maintenance for count single patched instructions as one sequence: each
+ * line's clean, one DSB, each line's invalidate, one DSB and one ISB, where
+ * clear_icache() on each would pay the barriers count times.
+ */
+void
+clear_icache_instrs(byte **pcs, uint count)
+{
+#    ifdef DR_HOST_NOT_TARGET
+    ASSERT_NOT_REACHED();
+#    else
+    uint i;
+    if (count == 0)
+        return;
+    if (dcache_line_size == 0) {
+        get_cache_info(&dcache_line_size, &icache_line_size, &d_to_i_coherent,
+                       &i_to_d_coherent);
+    }
+    if (!i_to_d_coherent) {
+        for (i = 0; i < count; i++) {
+            ptr_uint_t addr = ALIGN_BACKWARD((ptr_uint_t)pcs[i], dcache_line_size);
+            __asm__ __volatile__("dc cvau, %0" : : "r"(addr) : "memory");
+        }
+    }
+    __asm__ __volatile__("dsb ish" : : : "memory");
+    if (!d_to_i_coherent) {
+        for (i = 0; i < count; i++) {
+            ptr_uint_t addr = ALIGN_BACKWARD((ptr_uint_t)pcs[i], icache_line_size);
+            __asm__ __volatile__("ic ivau, %0" : : "r"(addr) : "memory");
+        }
+        __asm__ __volatile__("dsb ish" : : : "memory");
+    }
+    __asm__ __volatile__("isb" : : : "memory");
+#        ifdef MACOS64
+    for (i = 0; i < count; i++)
+        sys_icache_invalidate(pcs[i], 4);
+#        endif
+#    endif
+}
+
 void
 clear_icache(void *beg, void *end)
 {
 #    ifdef DR_HOST_NOT_TARGET
     ASSERT_NOT_REACHED();
 #    else
-    static size_t dcache_line_size = 0;
-    static size_t icache_line_size = 0;
-    static bool d_to_i_coherent = 0;
-    static bool i_to_d_coherent = 0;
     ptr_uint_t beg_uint = (ptr_uint_t)beg;
     ptr_uint_t end_uint = (ptr_uint_t)end;
     ptr_uint_t addr;
