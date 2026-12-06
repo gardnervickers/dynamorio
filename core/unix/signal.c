@@ -328,6 +328,18 @@ detached_sigact_write_unlock(kernel_sigset_t *saved_mask)
     sigprocmask_syscall(SIG_SETMASK, saved_mask, NULL, sizeof(*saved_mask));
 }
 
+/* Whether sig's entry is the default action and not consumed (unlocked read: a
+ * zero entry is never consumed, and a racing native sigaction by another thread is
+ * one the old unconditional overwrite would have lost).
+ */
+static bool
+detached_sigact_is_default(int sig)
+{
+    static const kernel_sigaction_t zero;
+    return detached_sigact_state[sig] != DETACHED_SIGACT_CONSUMED &&
+        memcmp(&detached_sigact[sig], &zero, sizeof(zero)) == 0;
+}
+
 /* Whether pc is in the reservation our stacks (including signal stacks) come from,
  * so that execute_native_handler() can tell a frame on one of our stacks from one on
  * the app's without our TLS, even after our heap is gone.  Meaningful only if
@@ -2205,8 +2217,13 @@ set_handler_and_record_app(dcontext_t *dcontext, thread_sig_info_t *info, int si
         LOG(THREAD, LOG_ASYNCH, 2,
             "prior handler is " PFX " vs main " PFX " with flags=0x%x for signal %d\n",
             oldact.handler, main_signal_handler, oldact.flags, sig);
-        if (oldact.handler == (handler_t)SIG_DFL) {
-            /* Not what a previous attach saved for native delivery. */
+        if (oldact.handler == (handler_t)SIG_DFL && !detached_sigact_is_default(sig)) {
+            /* Not what a previous attach saved for native delivery.  An entry that
+             * already says default and was not consumed (every signal at a process
+             * start) needs no write: only CONSUMED is told apart from SAVED and
+             * UNSET, and a zero entry is never consumed.  That skips the lock and its
+             * two sigprocmask calls for nearly every signal.
+             */
             kernel_sigset_t saved_mask;
             detached_sigact_write_lock(&saved_mask);
             memset(&detached_sigact[sig], 0, sizeof(detached_sigact[sig]));
