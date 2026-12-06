@@ -5730,8 +5730,13 @@ set_syscall_param(dcontext_t *dcontext, int param_num, reg_t new_value)
  * (syscall_start_ns, from os_syscall_restart_pre()).
  */
 #    define RESTART_FUTEX_WAIT 0
+#    define RESTART_FUTEX_WAKE 1
+#    define RESTART_FUTEX_REQUEUE 3
+#    define RESTART_FUTEX_CMP_REQUEUE 4
+#    define RESTART_FUTEX_WAKE_OP 5
 #    define RESTART_FUTEX_LOCK_PI 6
 #    define RESTART_FUTEX_WAIT_BITSET 9
+#    define RESTART_FUTEX_WAKE_BITSET 10
 #    define RESTART_FUTEX_WAIT_REQUEUE_PI 11
 #    define RESTART_FUTEX_LOCK_PI2 13
 #    define RESTART_FUTEX_CMD_MASK 0x7f
@@ -5966,8 +5971,9 @@ os_syscall_fail_eintr(dcontext_t *dcontext)
  * the instruction to restart an interrupted syscall only for the -ERESTARTSYS,
  * -ERESTARTNOINTR and (without a handler) -ERESTARTNOHAND results.  These sleeps
  * give none of them: an interrupted one fails with EINTR with a handler, or
- * becomes restart_syscall after a stop (-ERESTART_RESTARTBLOCK).  We put the
- * thread back there ourselves to issue a syscall again after our own signal
+ * becomes restart_syscall after a stop (-ERESTART_RESTARTBLOCK).  Futex wakes and
+ * requeues never wait, so no signal interrupts them.  We put the thread back there
+ * ourselves to issue a syscall again after our own signal
  * (restart_syscall_interrupted_by_us()), with its timeout already advanced.
  */
 bool
@@ -5985,6 +5991,10 @@ os_syscall_unissued_at_syscall_instr(dcontext_t *dcontext, reg_t sysnum, reg_t a
     case SYS_clock_nanosleep: return !TESTANY(RESTART_TIMER_ABSTIME, (int)arg1);
     case SYS_futex: {
         int cmd = (int)arg1 & RESTART_FUTEX_CMD_MASK;
+        if (cmd == RESTART_FUTEX_WAKE || cmd == RESTART_FUTEX_WAKE_BITSET ||
+            cmd == RESTART_FUTEX_WAKE_OP || cmd == RESTART_FUTEX_REQUEUE ||
+            cmd == RESTART_FUTEX_CMP_REQUEUE)
+            return true;
         /* Without a timeout an interrupted wait gives -ERESTARTSYS. */
         return (cmd == RESTART_FUTEX_WAIT || cmd == RESTART_FUTEX_WAIT_BITSET) &&
             arg3 != 0;
