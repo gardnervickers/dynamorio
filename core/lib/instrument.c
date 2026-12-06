@@ -1697,7 +1697,9 @@ check_ilist_translations(instrlist_t *ilist)
     instr_t *in;
     for (in = instrlist_first(ilist); in != NULL; in = instr_get_next(in)) {
         if (!instr_opcode_valid(in)) {
-            CLIENT_ASSERT(INTERNAL_OPTION(fast_client_decode), "level 0 instr found");
+            /* A meta instr a client inserted as raw bits needs no translation. */
+            CLIENT_ASSERT(INTERNAL_OPTION(fast_client_decode) || instr_is_meta(in),
+                          "level 0 instr found");
         } else if (instr_is_app(in)) {
             DOLOG(LOG_INTERP, 1, {
                 if (instr_get_translation(in) == NULL) {
