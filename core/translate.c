@@ -113,6 +113,43 @@ translate_walk_init(translate_walk_t *walk, byte *start_cache, byte *end_cache,
         walk->reg_spill_offs[r] = UINT_MAX;
 }
 
+#if defined(LINUX) && defined(AARCH64)
+/* The test of a run-time syscall number that mangle_syscall() puts in front of an
+ * inlined svc: it computes in registers it has spilled, branches only within
+ * itself and writes neither memory nor flags.  Its restores, one set on each
+ * path, are an epilogue that translate_walk_restore() emulates.  We recognize it
+ * only in a list that reaches the svc, so that a pc anywhere in it, and at the
+ * svc where a thread blocks, has full state.
+ */
+static bool
+instr_is_syscall_number_check(instr_t *inst, translate_walk_t *walk)
+{
+    if (!instr_is_meta(inst) || instr_writes_memory(inst) ||
+        TESTANY(EFLAGS_WRITE_ALL, instr_get_arith_flags(inst, DR_QUERY_DEFAULT)))
+        return false;
+    if (instr_is_cti(inst) && !opnd_is_instr(instr_get_target(inst)))
+        return false;
+    for (int i = 0; i < instr_num_dsts(inst); i++) {
+        opnd_t dst = instr_get_dst(inst, i);
+        if (!opnd_is_reg(dst))
+            return false;
+        reg_id_t reg = reg_to_pointer_sized(opnd_get_reg(dst));
+        if (reg < REG_START_SPILL || reg > REG_STOP_SPILL ||
+            walk->reg_spill_offs[reg - REG_START_SPILL] == UINT_MAX)
+            return false;
+    }
+    for (instr_t *next = instr_get_next(inst); next != NULL; next = instr_get_next(next)) {
+        if (instr_is_label(next))
+            continue;
+        if (instr_get_translation(next) != instr_get_translation(inst))
+            return false;
+        if (instr_is_app(next) && instr_is_syscall(next))
+            return true;
+    }
+    return false;
+}
+#endif
+
 #ifdef UNIX
 static inline bool
 instr_is_inline_syscall_jmp(dcontext_t *dcontext, instr_t *inst)
@@ -623,6 +660,11 @@ translate_walk_track_post_instr(dcontext_t *tdcontext, instr_t *inst,
 #if defined(AARCH64)
         else if (instr_is_pauth_branch_mangling(tdcontext, inst)) {
             /* nothing to do. */
+        }
+#endif
+#if defined(LINUX) && defined(AARCH64)
+        else if (instr_is_syscall_number_check(inst, walk)) {
+            /* nothing to do: the registers it writes are restored from spills */
         }
 #endif
         /* Single step mangling adds a nop. */
