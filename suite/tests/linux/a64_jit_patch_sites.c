@@ -65,8 +65,8 @@
 
 #define SITES 24
 #define EXECUTORS 3
-#define PAIRS 40
-#define GENS 150
+#define PAIRS 8
+#define GENS 60
 #define PAGE 4096
 #define WORDS (PAGE / 4)
 

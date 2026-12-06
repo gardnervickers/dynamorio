@@ -1198,7 +1198,11 @@ OPTION_DEFAULT_INTERNAL(uint, alt_hash_func, 1,
                         "tables except those that have in cache lookups")
 
 OPTION_DEFAULT(
-    uint, ibl_hash_func_offset, 0,
+    uint, ibl_hash_func_offset,
+    /* AArch64 targets are 4-byte aligned: the two low bits only cluster tags
+     * (Seedbox measured 3-12 % on Go, Rust and network-service guests).
+     */
+    IF_AARCH64_ELSE(2, 0),
     /* Ignore LSB bits for ret and indjmp hashtables (use ibl_indcall_hash_offset
      * for indcall hashtables).
      * This may change the hash function distribution and for offsets
@@ -1254,8 +1258,11 @@ OPTION_DEFAULT(uint, private_ibl_targets_load,
 
 OPTION_DEFAULT(uint, private_bb_ibl_targets_load,
                /* BB IBL tables are not proven to be performance critical trying a 1/2
+                * On AArch64 lookups collided enough at 60 % to cost Seedbox's guests
+                * several percent: resize at 40 %.
                 */
-               60, "load factor percent for private ibl hashtables targeting shared bbs")
+               IF_AARCH64_ELSE(40, 60),
+               "load factor percent for private ibl hashtables targeting shared bbs")
 
 OPTION_DEFAULT(uint, shared_ibt_table_trace_init, 7,
                "Shared trace shared IBT tables initial size, log_2 (in bits)")
