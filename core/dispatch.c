@@ -435,6 +435,12 @@ dispatch_enter_fcache(dcontext_t *dcontext, fragment_t *targetf)
     ASSERT(targetf != NULL);
     /* ensure we don't take over when we should be going native */
     ASSERT(dcontext->native_exec_postsyscall == NULL);
+#ifdef LINUX
+    /* A parked futex wait (os_park_pre()) always ends in post_system_call() or
+     * in handle_system_call()'s aborted entry; never run app code still parked.
+     */
+    os_park_post(dcontext);
+#endif
 
     /* We wait until here, rather than at cache exit time, to do lazy
      * linking so we can link to newly created fragments.
@@ -2243,6 +2249,8 @@ handle_system_call(dcontext_t *dcontext)
                 dcontext->signals_pending = -1;
             }
 #    endif
+            /* A futex wait parks here (os_park_pre()) until post_system_call(). */
+            IF_LINUX(os_park_pre(dcontext));
             enter_fcache(dcontext,
                          (fcache_enter_func_t)
                          /* DEFAULT_ISA_MODE as we want the ISA mode of our gencode */
@@ -2257,6 +2265,8 @@ handle_system_call(dcontext_t *dcontext)
 #endif
         } while (repeat);
 #ifdef LINUX
+        /* The syscall was not entered: no post_system_call() unparks the thread. */
+        os_park_post(dcontext);
         if (fail_masked_wait) {
             LOG(THREAD, LOG_DISPATCH, 2,
                 "Signal pending at a wait with a temporary mask: failing it\n");

@@ -193,7 +193,15 @@ bool
 os_thread_suspend(thread_record_t *tr);
 #ifdef UNIX
 bool
-os_thread_suspend_unless_vfork(thread_record_t *tr, bool *skipped);
+os_thread_suspend_unless_vfork(thread_record_t *tr, bool *skipped, bool allow_parked);
+bool
+os_thread_synched_unsuspended(thread_record_t *tr);
+#ifdef LINUX
+void
+os_park_pre(dcontext_t *dcontext);
+void
+os_park_post(dcontext_t *dcontext);
+#endif
 void
 os_thread_wait_resumed(thread_record_t *tr);
 bool

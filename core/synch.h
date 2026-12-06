@@ -120,6 +120,13 @@ enum {
 
     /* specifies whether we should terminate client threads */
     THREAD_SYNCH_SKIP_CLIENT_THREAD = 0x00000010,
+
+    /* A thread parked in a futex wait (os_park_pre(), -park_futex_waits) may be
+     * counted as synched without being suspended.  Only for a synch-all flush,
+     * which leaves such a thread's dcontext alone; not for a reset, a client's
+     * suspend-all or anything else that needs the thread truly stopped.
+     */
+    THREAD_SYNCH_SKIP_PARKED = 0x00000020,
 };
 
 /* convenience macros */

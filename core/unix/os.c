@@ -75,6 +75,7 @@
 #include "../globals.h"
 #include "../hashtable.h"
 #include "../native_exec.h"
+#include "../fragment.h" /* fragment_private_created() */
 #include <unistd.h> /* for write and usleep and _exit */
 #include <limits.h>
 
@@ -4006,7 +4007,7 @@ send_suspend_signal(thread_record_t *tr, pid_t pid, thread_id_t tid)
 }
 
 static bool
-os_thread_suspend_internal(thread_record_t *tr, bool *vfork_skipped);
+os_thread_suspend_internal(thread_record_t *tr, bool *vfork_skipped, bool allow_parked);
 #ifdef LINUX
 static bool
 os_thread_in_vfork(thread_record_t *tr);
@@ -4075,7 +4076,7 @@ os_thread_resumed_not_run(thread_record_t *tr)
 bool
 os_thread_suspend(thread_record_t *tr)
 {
-    return os_thread_suspend_internal(tr, NULL);
+    return os_thread_suspend_internal(tr, NULL, false);
 }
 
 /* Like os_thread_suspend(), but a thread waiting in a vfork-style clone is left
@@ -4085,14 +4086,30 @@ os_thread_suspend(thread_record_t *tr)
  * suspend_lock, which os_vfork_pre() also takes to set vfork_waiting.
  */
 bool
-os_thread_suspend_unless_vfork(thread_record_t *tr, bool *skipped)
+os_thread_suspend_unless_vfork(thread_record_t *tr, bool *skipped, bool allow_parked)
 {
     *skipped = false;
-    return os_thread_suspend_internal(tr, skipped);
+    return os_thread_suspend_internal(tr, skipped, allow_parked);
+}
+
+/* Whether a synch-all counted tr as synched without suspending it (vfork, or
+ * parked in a futex wait): it is not stopped, so its dcontext is its own.
+ */
+bool
+os_thread_synched_unsuspended(thread_record_t *tr)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)tr->dcontext->os_field;
+    bool res;
+    if (ostd == NULL)
+        return false;
+    d_r_mutex_lock(&ostd->suspend_lock);
+    res = ostd->vfork_skips > 0;
+    d_r_mutex_unlock(&ostd->suspend_lock);
+    return res;
 }
 
 static bool
-os_thread_suspend_internal(thread_record_t *tr, bool *vfork_skipped)
+os_thread_suspend_internal(thread_record_t *tr, bool *vfork_skipped, bool allow_parked)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)tr->dcontext->os_field;
     ASSERT(ostd != NULL);
@@ -4101,7 +4118,10 @@ os_thread_suspend_internal(thread_record_t *tr, bool *vfork_skipped)
      */
     d_r_mutex_lock(&ostd->suspend_lock);
     os_thread_finish_resume(ostd);
-    if (vfork_skipped != NULL && ostd->vfork_waiting) {
+    if (vfork_skipped != NULL &&
+        (ostd->vfork_waiting || (allow_parked && ostd->parked))) {
+        if (!ostd->vfork_waiting)
+            ostd->park_skipped = true;
         ostd->vfork_skips++;
         *vfork_skipped = true;
         d_r_mutex_unlock(&ostd->suspend_lock);
@@ -8198,6 +8218,78 @@ os_vfork_post(dcontext_t *dcontext)
     set_synch_state(dcontext, THREAD_SYNCH_NONE);
 }
 
+/* -park_futex_waits: dcontext's thread is about to enter do_syscall for a futex
+ * wait (os_syscall_may_block()).  From here until os_park_post() it
+ * runs only DR's syscall gencode and the kernel's wait, so a synch-all that
+ * allows it counts the thread as synched without a suspend signal, which would
+ * only interrupt the wait for it to be re-entered (os_thread_suspend_internal()).
+ * "No xfer" keeps a flush from redirecting it, and the flush leaves its dcontext
+ * alone (os_thread_synched_unsuspended()).  Not when a suspend is already
+ * pending: the thread takes that signal in DR code first.
+ */
+/* Whether dcontext's syscall, about to be issued, is a futex wait.  Futex is taken
+ * through DR (ignorable_system_call() refuses it, as it does the poll, epoll and
+ * sleep waits), so a thread blocked in one is in DR's syscall path
+ * (os_park_pre()).  Parking the other waits too measured no gain (sv perf loop).
+ */
+static bool
+os_syscall_may_block(dcontext_t *dcontext)
+{
+    int cmd;
+    if (dcontext->sys_num != SYS_futex)
+        return false;
+    cmd = (int)sys_param(dcontext, 1) & RESTART_FUTEX_CMD_MASK;
+    return cmd == RESTART_FUTEX_WAIT || cmd == RESTART_FUTEX_WAIT_BITSET;
+}
+
+void
+os_park_pre(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    /* With thread-private fragments a flush would free this thread's own, which
+     * it may still refer to after the wait: no parking then.
+     */
+    if (!DYNAMO_OPTION(park_futex_waits) || ostd == NULL || fragment_private_created() ||
+        !os_syscall_may_block(dcontext))
+        return;
+    set_synch_state(dcontext, THREAD_SYNCH_NO_LOCKS_NO_XFER);
+    d_r_mutex_lock(&ostd->suspend_lock);
+    if (ostd->suspend_count == 0)
+        ostd->parked = true;
+    d_r_mutex_unlock(&ostd->suspend_lock);
+    if (!ostd->parked)
+        set_synch_state(dcontext, THREAD_SYNCH_NONE);
+}
+
+/* The parked wait is over (post-syscall handling, or any way back to the cache
+ * without it).  A synch-all that counted the thread as synched may still be
+ * running: wait for it before going on, as os_vfork_post() does.
+ */
+void
+os_park_post(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    bool skipped;
+    if (ostd == NULL || !ostd->parked)
+        return;
+    d_r_mutex_lock(&ostd->suspend_lock);
+    ostd->parked = false;
+    skipped = ostd->park_skipped;
+    ostd->park_skipped = false;
+    while (ostd->vfork_skips > 0) {
+        int skips = ostd->vfork_skips;
+        d_r_mutex_unlock(&ostd->suspend_lock);
+        ksynch_wait(&ostd->vfork_skips, skips, 0);
+        d_r_mutex_lock(&ostd->suspend_lock);
+    }
+    d_r_mutex_unlock(&ostd->suspend_lock);
+    if (skipped) {
+        d_r_mutex_lock(&all_threads_synch_lock);
+        d_r_mutex_unlock(&all_threads_synch_lock);
+    }
+    set_synch_state(dcontext, THREAD_SYNCH_NONE);
+}
+
 /* The kernel rejected a thread-creating clone (pthread_create can hit EAGAIN under
  * a pids limit, for instance): no child runs new_thread_setup(), so undo what
  * handle_clone_pre() did for it. Otherwise the leaked uninit_thread_count makes
@@ -10214,6 +10306,7 @@ post_system_call(dcontext_t *dcontext)
     DEBUG_DECLARE(bool ok;)
 
     RSTATS_INC(post_syscall);
+    IF_LINUX(os_park_post(dcontext));
     /* Every path below, failure included, is past the syscall. */
     IF_NO_MEMQUERY(memcache_unmap_syscall_end(dcontext, true /*post_syscall*/));
 

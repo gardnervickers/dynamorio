@@ -2311,7 +2311,9 @@ fragment_init_heap(fragment_t *f, app_pc tag, int direct_exits, int indirect_exi
  * so long as the bb_building_lock is held!
  */
 /* Set once any thread-private fragment has been created: an IC IVAU flush that
- * skips its synchall (dispatch.c) looks only at shared fragments.
+ * skips its synchall (dispatch.c) looks only at shared fragments, and a flush
+ * frees the private fragments of the threads it synchs, so a parked thread
+ * (os_park_pre()) may be counted as synched only while there are none.
  */
 DECLARE_NEVERPROT_VAR(static volatile bool private_fragment_created, false);
 
@@ -6083,8 +6085,11 @@ flush_fragments_synchall_start(dcontext_t *ignored, app_pc base, size_t size,
                             * the failed thread is some injected thread not
                             * running to-be-flushed code, so we continue
                             * with the flush!
+                            * A thread parked in a futex wait need not stop: we
+                            * do not touch its state below.
                             */
-                           THREAD_SYNCH_SUSPEND_FAILURE_IGNORE);
+                           THREAD_SYNCH_SUSPEND_FAILURE_IGNORE |
+                               THREAD_SYNCH_SKIP_PARKED);
     ASSERT(ok);
     /* now we own the thread_initexit_lock */
     ASSERT(OWN_MUTEX(&all_threads_synch_lock) && OWN_MUTEX(&thread_initexit_lock));
@@ -6164,7 +6169,13 @@ flush_fragments_synchall_start(dcontext_t *ignored, app_pc base, size_t size,
                     translate_from_synchall_to_dispatch(flush_threads[i], desired_state);
                 }
             }
-            if (dcontext == my_dcontext || thread_synch_successful(flush_threads[i])) {
+            if (dcontext == my_dcontext ||
+                (thread_synch_successful(flush_threads[i]) &&
+                 /* Counted as synched while running in DR's syscall path or the
+                  * kernel (vfork, a parked futex wait): it has no cache state,
+                  * and it owns its dcontext.
+                  */
+                 IF_UNIX_ELSE(!os_thread_synched_unsuspended(flush_threads[i]), true))) {
                 IF_UNIX(signal_cache_exit(dcontext));
                 last_exit_deleted(dcontext);
                 /* case 7394: need to abort other threads' trace building
