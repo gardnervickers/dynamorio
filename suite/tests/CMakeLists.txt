@@ -5719,6 +5719,12 @@ if (UNIX)
       torunonly(linux.a64_code_copy_wx_hwcc linux.a64_code_copy_wx
         linux/a64_code_copy_wx.c "" "")
       set(linux.a64_code_copy_wx_hwcc_expectbase "a64_code_copy_wx")
+      # A synchall (an IC IVAU flush) while a thread is blocked at, or passing
+      # through, the in-cache test of a run-time syscall number, and a signal to
+      # a thread blocked there: the test's pcs must translate to full state.
+      tobuild_ops(linux.a64_syscall_check_synch linux/a64_syscall_check_synch.c
+        "-no_hw_cache_consistency" "")
+      link_with_pthread(linux.a64_syscall_check_synch)
     endif ()
   endif ()
 

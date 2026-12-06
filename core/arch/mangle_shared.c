@@ -1021,6 +1021,26 @@ ilist_find_sysnum(instrlist_t *ilist, instr_t *instr)
 }
 #endif
 
+#if defined(LINUX) && defined(AARCH64)
+/* Restores x0 and x1 on one path out of the run-time syscall-number test below.
+ * Each path has its own, so a walk in translation order cannot track them as
+ * spills: they are an epilogue, which translation emulates forward from the
+ * thread's pc (translate_walk_restore()).  They keep the syscall's translation:
+ * the syscall has not run.
+ */
+static void
+insert_syscall_check_restores(dcontext_t *dcontext, instrlist_t *ilist, instr_t *where)
+{
+    instr_t *restore;
+    restore = instr_create_restore_from_tls(dcontext, DR_REG_X0, TLS_REG0_SLOT);
+    instr_set_our_mangling_epilogue(restore, true);
+    PRE(ilist, where, restore);
+    restore = instr_create_restore_from_tls(dcontext, DR_REG_X1, TLS_REG1_SLOT);
+    instr_set_our_mangling_epilogue(restore, true);
+    PRE(ilist, where, restore);
+}
+#endif
+
 static void
 mangle_syscall(dcontext_t *dcontext, instrlist_t *ilist, uint flags, instr_t *instr,
                instr_t *next_instr)
@@ -1095,16 +1115,10 @@ mangle_syscall(dcontext_t *dcontext, instrlist_t *ilist, uint flags, instr_t *in
         PRE(ilist, instr, instr_create_1dst_2src(dcontext, OP_lsrv, x1, x1, x8));
         PRE(ilist, instr,
             INSTR_CREATE_tbz(dcontext, opnd_create_instr(slow), x1, OPND_CREATE_INT(0)));
-        PRE(ilist, instr,
-            instr_create_restore_from_tls(dcontext, DR_REG_X0, TLS_REG0_SLOT));
-        PRE(ilist, instr,
-            instr_create_restore_from_tls(dcontext, DR_REG_X1, TLS_REG1_SLOT));
+        insert_syscall_check_restores(dcontext, ilist, instr);
         PRE(ilist, instr, XINST_CREATE_jump(dcontext, opnd_create_instr(fast)));
         PRE(ilist, instr, slow);
-        PRE(ilist, instr,
-            instr_create_restore_from_tls(dcontext, DR_REG_X0, TLS_REG0_SLOT));
-        PRE(ilist, instr,
-            instr_create_restore_from_tls(dcontext, DR_REG_X1, TLS_REG1_SLOT));
+        insert_syscall_check_restores(dcontext, ilist, instr);
         /* Not meta, like the signal barrier's exit below. */
         exit = XINST_CREATE_jump(
             dcontext,

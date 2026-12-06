@@ -1,0 +1,3 @@
+signal at a blocked read: frames exact
+flushes with a blocked read: one byte per read
+loop through the test: registers intact
