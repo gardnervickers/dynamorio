@@ -1052,6 +1052,13 @@ struct _dcontext_t {
     /* Used to abort bb building on decode faults.  Not persistent across cache. */
     void *bb_build_info;
 
+    /* While this thread translates another thread's state (recreate_app_state()),
+     * that thread's dcontext: its heap holds the rebuilt ilist and frees it, so an
+     * IR query that decodes an instr there lazily must allocate from it too
+     * (instr_implicit_dcontext()).  NULL otherwise.
+     */
+    dcontext_t *ir_owner;
+
 #ifdef UNIX
     pending_nudge_t *nudge_pending;
     /* frag we unlinked to expedite nudge delivery */
