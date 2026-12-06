@@ -2453,11 +2453,44 @@ reload_dynamorio(void **init_sp, app_pc conflict_start, app_pc conflict_end)
  * only the measured use decides, and one executable always gets the same
  * register.
  */
+/* Whether the executable carries Go's build ID note (owner "Go", type 4; the Go
+ * linker writes its name as "Go\0\0"), which it writes into every executable.
+ */
+static bool
+privload_has_go_note(elf_loader_t *ld)
+{
+    for (int i = 0; i < ld->ehdr->e_phnum; i++) {
+        ELF_PROGRAM_HEADER_TYPE *ph = &ld->phdrs[i];
+        if (ph->p_type != PT_NOTE)
+            continue;
+        byte *note = (byte *)(ph->p_vaddr + ld->load_delta);
+        byte *end = note + ph->p_filesz;
+        while (note + sizeof(ELF_NOTE_HEADER_TYPE) <= end) {
+            ELF_NOTE_HEADER_TYPE *nh = (ELF_NOTE_HEADER_TYPE *)note;
+            byte *name = note + sizeof(*nh);
+            byte *next = name + ALIGN_FORWARD(nh->n_namesz, 4) + ALIGN_FORWARD(nh->n_descsz, 4);
+            if (next > end || next <= note)
+                break;
+            if (nh->n_type == 4 && (nh->n_namesz == 3 || nh->n_namesz == 4) &&
+                memcmp(name, "Go", 3) == 0)
+                return true;
+            note = next;
+        }
+    }
+    return false;
+}
+
 static void
 privload_choose_stolen_reg(elf_loader_t *ld)
 {
     extern uint steal_reg_for_executable;
     uint64 x28 = 0, x23 = 0;
+    /* Only Go code bases memory accesses on x28 that much: skip reading every
+     * code word (and faulting in every text page) of each other executable at
+     * each process start.
+     */
+    if (!privload_has_go_note(ld))
+        return;
     for (int i = 0; i < ld->ehdr->e_phnum; i++) {
         ELF_PROGRAM_HEADER_TYPE *ph = &ld->phdrs[i];
         if (ph->p_type != PT_LOAD || !TEST(PF_X, ph->p_flags))
