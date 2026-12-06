@@ -402,6 +402,8 @@ instr_decode(dcontext_t *dcontext, instr_t *instr);
 /* Calls instr_decode() with the current dcontext.  *Not* exported.  Mostly
  * useful as the slow path for IR routines that get inlined.
  */
+dcontext_t *
+instr_implicit_dcontext(void);
 instr_t *
 instr_decode_with_current_dcontext(instr_t *instr);
 
