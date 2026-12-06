@@ -2176,8 +2176,12 @@ d_r_mangle(dcontext_t *dcontext, instrlist_t *ilist, uint *flags DR_PARAM_INOUT,
         }
 #endif
 #if defined(AARCH64)
-        if (!instr_is_meta(instr) && instr_uses_reg(instr, dr_reg_stolen))
+        if (!instr_is_meta(instr) && instr_uses_reg(instr, dr_reg_stolen)) {
+            /* A move to or from the stolen register is replaced outright. */
+            if (mangle_stolen_reg_move(dcontext, ilist, instr))
+                continue;
             next_instr = mangle_special_registers(dcontext, ilist, instr, next_instr);
+        }
 #elif defined(ARM)
         /* Our stolen reg model is to expose to the client.  We assume that any
          * meta instrs using it are using it as TLS.  Ditto w/ use of PC.

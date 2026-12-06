@@ -2442,6 +2442,309 @@ restore_tls_base_to_stolen_reg(dcontext_t *dcontext, instrlist_t *ilist, instr_t
     ASSERT(instr_is_our_mangling(move));
 }
 
+#ifdef AARCH64
+/* Substitution mangling of the stolen register.
+ *
+ * Rather than swap the application's value into the stolen register around an
+ * application instruction that names it (mangle_stolen_reg(): five or six
+ * extra instructions, and a stretch in which the stolen register does not hold
+ * our TLS base), we rename the register in the instruction to a scratch
+ * register that holds the application's value.  The stolen register keeps our
+ * TLS base throughout.
+ *
+ * - An instruction that only reads the stolen register, and writes a general
+ *   register it does not read, uses that destination as the scratch.  For a
+ *   load based on the stolen register:
+ *       str  dst, [tls, #TLS_REG0_SLOT]     ; only so a fault can report dst
+ *       ldr  dst, [tls, #TLS_REG_STOLEN_SLOT]
+ *       ldr  dst, [dst, #imm]               ; the application's load, renamed
+ *   The spill of dst ends when the application's instruction completes, which
+ *   translate_walk_track_post_instr() knows.
+ * - A 64-bit move to or from the stolen register is one TLS access
+ *   (mangle_stolen_reg_move()).
+ * - Anything else spills a scratch register the instruction does not use:
+ *       str  s, [tls, #slot]
+ *       ldr  s, [tls, #TLS_REG_STOLEN_SLOT] ; if the instruction reads it
+ *       <the application's instruction, renamed>
+ *       str  s, [tls, #TLS_REG_STOLEN_SLOT] ; if the instruction writes it
+ *       ldr  s, [tls, #slot]
+ *   The last two are a mangling epilogue, which translation emulates.
+ */
+
+/* Whether instr is a load or store of the stolen register's own value: it names
+ * the register only as data, and its only memory operand is the one it loads
+ * from or stores to.
+ */
+static bool
+instr_loads_or_stores_stolen_reg(instr_t *instr)
+{
+    int opc = instr_get_opcode(instr);
+    if (opc != OP_ldr && opc != OP_str && opc != OP_ldp && opc != OP_stp &&
+        opc != OP_ldur && opc != OP_stur)
+        return false;
+    for (int i = 0; i < instr_num_srcs(instr); i++) {
+        opnd_t opnd = instr_get_src(instr, i);
+        if (opnd_is_base_disp(opnd) && opnd_uses_reg(opnd, dr_reg_stolen))
+            return false;
+    }
+    for (int i = 0; i < instr_num_dsts(instr); i++) {
+        opnd_t opnd = instr_get_dst(instr, i);
+        if (opnd_is_base_disp(opnd) && opnd_uses_reg(opnd, dr_reg_stolen))
+            return false;
+    }
+    return true;
+}
+
+/* Block building is most of a process start, and the encoder most of block
+ * building, so nothing below runs it where a word can be written directly:
+ * an instruction given its encoding as raw bits is copied when the fragment is
+ * emitted.  The operands stay valid beside the bits.
+ */
+static void
+instr_attach_encoding(dcontext_t *dcontext, instr_t *instr, uint word)
+{
+    instr_allocate_raw_bits(dcontext, instr, AARCH64_INSTR_SIZE);
+    instr_set_raw_word(instr, 0, word);
+    instr_set_operands_valid(instr, true);
+}
+
+/* A load from or store to one of our TLS slots, already encoded:
+ * ldr/str reg, [stolen, #slot], reg being X0 to X30 or XZR.
+ */
+static instr_t *
+create_encoded_tls_access(dcontext_t *dcontext, bool load, reg_id_t reg, ushort slot)
+{
+    instr_t *instr = load ? instr_create_restore_from_tls(dcontext, reg, slot)
+                          : instr_create_save_to_tls(dcontext, reg, slot);
+    uint offs = os_tls_offset(slot);
+    uint rt = reg == DR_REG_XZR ? 31 : (uint)(reg - DR_REG_X0);
+    ASSERT(reg == DR_REG_XZR || (reg >= DR_REG_X0 && reg <= DR_REG_X30));
+    if (ALIGNED(offs, 8) && offs / 8 < (1 << 12)) {
+        uint word = (load ? 0xf9400000 : 0xf9000000) | (offs / 8) << 10 |
+            (uint)(dr_reg_stolen - DR_REG_X0) << 5 | rt;
+        DOCHECK(1, {
+            byte check[AARCH64_INSTR_SIZE];
+            ASSERT(instr_encode_ignore_reachability(dcontext, instr, check) != NULL &&
+                   *(uint *)check == word);
+        });
+        instr_attach_encoding(dcontext, instr, word);
+    }
+    return instr;
+}
+
+/* Gives instr, in which the stolen register has just been renamed to reg, its
+ * new encoding as raw bits.  Returns false if it has none.
+ *
+ * decoded is the word bb building decoded instr from (bb_build_decoded_word()),
+ * when have_decoded.  When the stolen register was named only as the base of
+ * instr's memory operand (base_only), which in every load and store but a
+ * literal load is bits 5 to 9 of the word, the new encoding is that word with
+ * those bits changed: the commonest case by far (a Go prologue's stack check,
+ * a JIT's thread-local loads) never reaches the encoder.
+ */
+static bool
+instr_take_renamed_encoding(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
+                            bool have_decoded, uint decoded, bool base_only,
+                            reg_id_t reg)
+{
+    uint word;
+    if (have_decoded && base_only &&
+        (decoded & 0x0a000000) == 0x08000000 /* loads and stores */ &&
+        (decoded & 0x3b000000) != 0x18000000 /* but not from a literal */ &&
+        ((decoded >> 5) & 31) == (uint)(dr_reg_stolen - DR_REG_X0)) {
+        word = (decoded & ~(31u << 5)) | (uint)(reg - DR_REG_X0) << 5;
+        DOCHECK(1, {
+            byte check[AARCH64_INSTR_SIZE];
+            ASSERT(instr_encode_ignore_reachability(dcontext, instr, check) != NULL &&
+                   *(uint *)check == word);
+        });
+    } else {
+        byte encoded[AARCH64_INSTR_SIZE];
+        /* An encoding that depends on where it lands is left to emission. */
+        if (instr_is_cti(instr) || instr_has_rel_addr_reference(instr))
+            return instr_is_encoding_possible(instr);
+        if (instr_encode_ignore_reachability(dcontext, instr, encoded) == NULL)
+            return false;
+        word = *(uint *)encoded;
+    }
+    /* The raw bits no longer say where the instruction came from. */
+    if (instr_get_translation(instr) == NULL)
+        instr_set_translation(instr, instrlist_get_translation_target(ilist));
+    instr_attach_encoding(dcontext, instr, word);
+    return true;
+}
+
+/* Whether the stolen register is named in instr only as the base of memory
+ * operands.
+ */
+static bool
+instr_names_stolen_reg_as_base_only(instr_t *instr)
+{
+    for (int i = 0; i < instr_num_srcs(instr) + instr_num_dsts(instr); i++) {
+        opnd_t opnd = i < instr_num_srcs(instr)
+            ? instr_get_src(instr, i)
+            : instr_get_dst(instr, i - instr_num_srcs(instr));
+        if (!opnd_uses_reg(opnd, dr_reg_stolen))
+            continue;
+        if (!opnd_is_base_disp(opnd) || opnd_get_base(opnd) != dr_reg_stolen ||
+            (opnd_get_index(opnd) != DR_REG_NULL &&
+             reg_overlap(opnd_get_index(opnd), dr_reg_stolen)))
+            return false;
+    }
+    return true;
+}
+
+/* Whether instr is a load based on the stolen register: it reads memory through
+ * it and writes none.
+ */
+static bool
+instr_loads_through_stolen_reg(instr_t *instr)
+{
+    if (!instr_reads_memory(instr) || instr_writes_memory(instr))
+        return false;
+    for (int i = 0; i < instr_num_srcs(instr); i++) {
+        opnd_t opnd = instr_get_src(instr, i);
+        if (opnd_is_base_disp(opnd) && opnd_get_base(opnd) == dr_reg_stolen)
+            return true;
+    }
+    return false;
+}
+
+/* The destination form above.  Returns false if instr is not of that kind. */
+static bool
+mangle_stolen_reg_into_dst(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr)
+{
+    enum { MAX_SRCS = 8 };
+    opnd_t saved[MAX_SRCS];
+    reg_id_t scratch = DR_REG_NULL;
+    int num_srcs = instr_num_srcs(instr);
+    uint decoded = 0;
+    bool have_decoded, base_only;
+    if (num_srcs > MAX_SRCS)
+        return false;
+    for (int i = 0; i < instr_num_dsts(instr); i++) {
+        opnd_t opnd = instr_get_dst(instr, i);
+        /* The register itself, the writeback of a base, or the address of a
+         * store.
+         */
+        if (opnd_uses_reg(opnd, dr_reg_stolen))
+            return false;
+        if (scratch == DR_REG_NULL && opnd_is_reg(opnd) &&
+            reg_is_gpr(opnd_get_reg(opnd))) {
+            reg_id_t reg = reg_to_pointer_sized(opnd_get_reg(opnd));
+            if (reg >= DR_REG_X0 && reg <= DR_REG_X30 &&
+                !instr_reads_from_reg(instr, reg, DR_QUERY_INCLUDE_ALL))
+                scratch = reg;
+        }
+    }
+    if (scratch == DR_REG_NULL)
+        return false;
+    have_decoded = bb_build_decoded_word(dcontext, instr, &decoded);
+    base_only = instr_names_stolen_reg_as_base_only(instr);
+    for (int i = 0; i < num_srcs; i++) {
+        opnd_t opnd = instr_get_src(instr, i);
+        saved[i] = opnd;
+        if (opnd_uses_reg(opnd, dr_reg_stolen)) {
+            opnd_replace_reg_resize(&opnd, dr_reg_stolen, scratch);
+            instr_set_src(instr, i, opnd);
+        }
+    }
+    if (instr_uses_reg(instr, dr_reg_stolen) ||
+        !instr_take_renamed_encoding(dcontext, ilist, instr, have_decoded, decoded,
+                                     base_only, scratch)) {
+        for (int i = 0; i < num_srcs; i++)
+            instr_set_src(instr, i, saved[i]);
+        return false;
+    }
+    PRE(ilist, instr,
+        create_encoded_tls_access(dcontext, false, scratch, TLS_REG0_SLOT));
+    PRE(ilist, instr,
+        create_encoded_tls_access(dcontext, true, scratch, TLS_REG_STOLEN_SLOT));
+    return true;
+}
+
+/* The general form above.  Returns false if instr cannot be renamed. */
+static bool
+mangle_stolen_reg_rename(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
+                         instr_t *next_instr)
+{
+    ushort slot;
+    bool should_restore;
+    bool reads = instr_reads_from_reg(instr, dr_reg_stolen, DR_QUERY_INCLUDE_ALL);
+    bool writes = instr_writes_to_reg(instr, dr_reg_stolen, DR_QUERY_INCLUDE_ALL);
+    uint decoded = 0;
+    bool have_decoded = bb_build_decoded_word(dcontext, instr, &decoded);
+    bool base_only = instr_names_stolen_reg_as_base_only(instr);
+    reg_id_t scratch = pick_scratch_reg(dcontext, instr, DR_REG_NULL, DR_REG_NULL,
+                                        DR_REG_NULL, false, &slot, &should_restore);
+    if (scratch == DR_REG_NULL)
+        return false;
+    instr_replace_reg_resize(instr, dr_reg_stolen, scratch);
+    if (instr_uses_reg(instr, dr_reg_stolen) ||
+        !instr_take_renamed_encoding(dcontext, ilist, instr, have_decoded, decoded,
+                                     base_only, scratch)) {
+        /* The scratch register is one the instruction did not name. */
+        instr_replace_reg_resize(instr, scratch, dr_reg_stolen);
+        return false;
+    }
+    PRE(ilist, instr, create_encoded_tls_access(dcontext, false, scratch, slot));
+    /* Every write of a general register on AArch64 writes all of it, so only a
+     * read needs the application's value.
+     */
+    if (reads) {
+        PRE(ilist, instr,
+            create_encoded_tls_access(dcontext, true, scratch, TLS_REG_STOLEN_SLOT));
+    }
+    if (writes) {
+        instr_t *store =
+            create_encoded_tls_access(dcontext, false, scratch, TLS_REG_STOLEN_SLOT);
+        PRE(ilist, next_instr,
+            instr_set_translation_mangling_epilogue(dcontext, ilist, store));
+    }
+    instr_t *restore = create_encoded_tls_access(dcontext, true, scratch, slot);
+    PRE(ilist, next_instr,
+        instr_set_translation_mangling_epilogue(dcontext, ilist, restore));
+    return true;
+}
+
+bool
+mangle_stolen_reg_move(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr)
+{
+    if (INTERNAL_OPTION(steal_reg_subst) == 0)
+        return false;
+    /* mov xd, xm is orr xd, xzr, xm, lsl #0. */
+    if (instr_get_opcode(instr) != OP_orr || instr_num_srcs(instr) != 4 ||
+        instr_num_dsts(instr) != 1)
+        return false;
+    opnd_t dst = instr_get_dst(instr, 0);
+    opnd_t zero = instr_get_src(instr, 0);
+    opnd_t src = instr_get_src(instr, 1);
+    opnd_t shift = instr_get_src(instr, 2);
+    opnd_t amount = instr_get_src(instr, 3);
+    if (!opnd_is_reg(dst) || !opnd_is_reg(zero) || !opnd_is_reg(src) ||
+        opnd_get_reg(zero) != DR_REG_XZR || !opnd_is_immed_int(shift) ||
+        opnd_get_immed_int(shift) != DR_SHIFT_LSL || !opnd_is_immed_int(amount) ||
+        opnd_get_immed_int(amount) != 0)
+        return false;
+    reg_id_t to = opnd_get_reg(dst);
+    reg_id_t from = opnd_get_reg(src);
+    if (to == dr_reg_stolen && from == dr_reg_stolen)
+        return false;
+    if (from == dr_reg_stolen && to >= DR_REG_X0 && to <= DR_REG_X30) {
+        PRE(ilist, instr,
+            create_encoded_tls_access(dcontext, true, to, TLS_REG_STOLEN_SLOT));
+    } else if (to == dr_reg_stolen &&
+               ((from >= DR_REG_X0 && from <= DR_REG_X30) || from == DR_REG_XZR)) {
+        PRE(ilist, instr,
+            create_encoded_tls_access(dcontext, false, from, TLS_REG_STOLEN_SLOT));
+    } else
+        return false;
+    instrlist_remove(ilist, instr);
+    instr_destroy(dcontext, instr);
+    return true;
+}
+#endif /* AARCH64 */
+
 /* Mangle simple dr_reg_stolen access.
  * dr_reg_stolen in gpr_list is handled in mangle_gpr_list_{read/write}.
  *
@@ -2493,6 +2796,18 @@ mangle_stolen_reg(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
             }
             ASSERT_NOT_REACHED();
         }
+    }
+#endif
+
+#ifdef AARCH64
+    if (!instr_to_be_removed && INTERNAL_OPTION(steal_reg_subst) != 0) {
+        bool all = INTERNAL_OPTION(steal_reg_subst) > 1;
+        if ((all || instr_loads_through_stolen_reg(instr)) &&
+            mangle_stolen_reg_into_dst(dcontext, ilist, instr))
+            return;
+        if ((all || instr_loads_or_stores_stolen_reg(instr)) &&
+            mangle_stolen_reg_rename(dcontext, ilist, instr, next_instr))
+            return;
     }
 #endif
 

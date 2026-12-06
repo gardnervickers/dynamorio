@@ -623,6 +623,13 @@ instr_t *
 mangle_special_registers(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
                          instr_t *next_instr);
 #endif
+#ifdef AARCH64
+/* Replaces a move between the stolen register and another register with one
+ * TLS access and destroys instr.  Returns false, leaving instr, if it is not one.
+ */
+bool
+mangle_stolen_reg_move(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr);
+#endif
 #if defined(AARCHXX) || defined(RISCV64)
 instr_t *
 mangle_exclusive_monitor_op(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,

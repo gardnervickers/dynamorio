@@ -621,6 +621,52 @@ fn original_aarch64_generated_signal_abi_and_public_spill_paths() {
     }
 }
 
+/// The application keeps live values in the register DR steals, under each
+/// way DR can mangle its uses: the swap (0), three renamed shapes (1) and every
+/// shape renamed (2). The fixture checks results, fault frames and their
+/// rewrites, signal frames, a raw fork and threads; its output must equal the
+/// native run's.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn stolen_register_uses_survive_swap_and_rename_mangling() {
+    for (binary, register) in [("stolen_reg_x28", "28"), ("stolen_reg_x23", "23")] {
+        let native = checked(binary, &[], Profile::Native, 0);
+        assert!(
+            native.stdout.ends_with("0 failures\n"),
+            "native {binary}: {}",
+            native.stdout
+        );
+        for subst in ["0", "1", "2"] {
+            for profile in [Profile::Plain, Profile::Client] {
+                let out = runner::run_with_options(
+                    binary,
+                    &[],
+                    profile,
+                    None,
+                    &[
+                        "-no_steal_reg_auto",
+                        "-steal_reg",
+                        register,
+                        "-steal_reg_subst",
+                        subst,
+                    ],
+                    None,
+                );
+                assert_eq!(
+                    out.code, 0,
+                    "{binary} subst {subst} profile={}:\n{}\n{}",
+                    out.profile, out.stdout, out.stderr
+                );
+                assert_eq!(
+                    out.stdout, native.stdout,
+                    "{binary} subst {subst} profile={}:\n{}",
+                    out.profile, out.stderr
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn original_indirect_calls_complete_250_async_signals_through_clean_calls() {
     let native = checked("cleancallsig", &[], Profile::Native, 0);

@@ -618,6 +618,23 @@ OPTION_DEFAULT(bool, x86_to_x64_ibl_opt, false,
 OPTION_DEFAULT_INTERNAL(uint, steal_reg, IF_X64_ELSE(28 /*r28*/, 10 /*r10*/),
                         "the register stolen/used by DynamoRIO")
 OPTION_DEFAULT_INTERNAL(uint, steal_reg_at_reset, 0, "reg to switch to at first reset")
+#    ifdef X64
+/* AArch64: how an application instruction that names the stolen register is
+ * mangled.  0 swaps the application's value into the stolen register around the
+ * instruction; 1 instead renames the register in three common shapes (a load
+ * based on it, a move to or from it, a load or store of it); 2 renames it in
+ * every instruction that can be re-encoded, using the instruction's own
+ * destination as the scratch register where it can.
+ */
+OPTION_DEFAULT_INTERNAL(uint, steal_reg_subst, 2,
+                        "rename the stolen register in app instrs: 0 no, 1 three "
+                        "shapes, 2 all")
+/* Whether early injection may pick the stolen register from the executable's
+ * measured register use (see privload_choose_stolen_reg()).
+ */
+OPTION_DEFAULT_INTERNAL(bool, steal_reg_auto, true,
+                        "pick the stolen register from the executable's register use")
+#    endif
 /* Optimization level of mangling:
  * 0 - no optimization,
  * 1 - simple optimization with fast and simple analysis for low overhead

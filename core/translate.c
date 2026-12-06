@@ -440,6 +440,34 @@ translate_walk_track_post_instr(dcontext_t *tdcontext, instr_t *inst,
     }
 #endif
 
+#ifdef AARCH64
+    /* mangle_stolen_reg_into_dst() spills the destination of an application
+     * instruction so that a fault in it reports the register's original value, and
+     * never restores it: once the application's instruction has executed, the
+     * register holds its result.  The only other mangling that leaves a register
+     * spilled across an application instruction that writes it is
+     * mangle_stolen_reg_rename(), whose instructions after that one are a
+     * mangling epilogue, which is emulated rather than restored from spills.
+     */
+    if (!instr_is_our_mangling(inst) && !instr_is_label(inst) && instr_valid(inst)) {
+        for (int i = 0; i < instr_num_dsts(inst); i++) {
+            opnd_t dst = instr_get_dst(inst, i);
+            if (!opnd_is_reg(dst) || !reg_is_gpr(opnd_get_reg(dst)))
+                continue;
+            reg = reg_to_pointer_sized(opnd_get_reg(dst));
+            if (reg < REG_START_SPILL || reg >= REG_START_SPILL + REG_SPILL_NUM)
+                continue;
+            r = reg - REG_START_SPILL;
+            if (walk->reg_spill_offs[r] != UINT_MAX && walk->reg_tls[r] &&
+                walk->reg_spill_offs[r] == os_tls_offset((ushort)TLS_REG0_SLOT)) {
+                LOG(THREAD_GET, LOG_INTERP, 4, "\t%s now holds the app's result\n",
+                    reg_names[reg]);
+                walk->reg_spill_offs[r] = UINT_MAX;
+            }
+        }
+    }
+#endif
+
     if (instr_is_label(inst)) {
         if (instr_get_note(inst) == (void *)DR_NOTE_CALL_SEQUENCE_START)
             walk->in_clean_call = true;
@@ -589,10 +617,16 @@ translate_walk_track_post_instr(dcontext_t *tdcontext, instr_t *inst,
                   * is all we need as the window where we've swapped regs is just
                   * one app instr w/ no mangling or instru between.
                   */
-                 instr_is_tls_restore(inst, dr_reg_stolen, TLS_REG_STOLEN_SLOT) ||
-                 /* The store has the swapped register as the base. */
+                 /* Substitution mangling loads the application's value into
+                  * the register that stands in for the stolen one, and stores
+                  * it back from there.
+                  */
+                 instr_is_tls_restore(inst, DR_REG_NULL, TLS_REG_STOLEN_SLOT) ||
+                 /* The swap's store has the swapped register as the base. */
                  (instr_get_opcode(inst) == OP_store &&
-                  opnd_get_reg(instr_get_src(inst, 0)) == dr_reg_stolen &&
+                  opnd_is_base_disp(instr_get_dst(inst, 0)) &&
+                  (opnd_get_reg(instr_get_src(inst, 0)) == dr_reg_stolen ||
+                   opnd_get_base(instr_get_dst(inst, 0)) == dr_reg_stolen) &&
                   opnd_get_disp(instr_get_dst(inst, 0)) ==
                       os_tls_offset(TLS_REG_STOLEN_SLOT))) {
             /* do nothing */
