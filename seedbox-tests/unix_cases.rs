@@ -970,3 +970,15 @@ fn public_observer_delivers_signal_queued_inside_clean_call() {
         );
     }
 }
+
+/// Two signals queued at one interrupted read settle it once: the first handler
+/// to run decides between restart and EINTR, and the other's frame nests on it.
+#[test]
+fn two_signals_at_one_interrupted_read_settle_it_once() {
+    triplet(
+        "pending_restart_order",
+        &["2000"],
+        1,
+        &["pending restart order iterations=2000", "OK"],
+    );
+}

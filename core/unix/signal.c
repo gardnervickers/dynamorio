@@ -7962,6 +7962,48 @@ execute_handler_from_cache(dcontext_t *dcontext, int sig, sigframe_rt_t *our_fra
     return true;
 }
 
+/* Signals that interrupted a syscall at our do_syscall keep its continuation for
+ * their frames (use_sigcontext, syscall_origin): the syscall instruction, to issue
+ * it after the handler, while the mcontext has our synthetic EINTR landing.
+ * Natively the kernel settles the syscall once, for the first handler it runs, and
+ * every later frame interrupts that handler.
+ *
+ * Returns the continuation that the frame for sig, which has none of its own, must
+ * resume at instead of the mcontext, if another queued signal has one: an unissued
+ * syscall runs after any handler, and an interrupted one restarts for a handler
+ * with SA_RESTART.
+ */
+static sigpending_t *
+pending_syscall_continuation_for(thread_sig_info_t *info, int sig)
+{
+    for (int i = 1; i <= MAX_SIGNUM; i++) {
+        for (sigpending_t *p = info->sigpending[i]; p != NULL; p = p->next) {
+            if (p->syscall_origin == PENDING_SYSCALL_NOT_ISSUED ||
+                (p->syscall_origin == PENDING_SYSCALL_KERNEL_RESTART &&
+                 info->sighand->action[sig] != NULL &&
+                 TEST(SA_RESTART, info->sighand->action[sig]->flags)))
+                return p;
+        }
+    }
+    return NULL;
+}
+
+/* Once a frame has replaced the app context, the continuations the other queued
+ * signals kept are stale (see above).  Built from one, a later frame would resume
+ * the syscall and abandon the first handler's frame, whose sigreturn then never
+ * restores the app's mask.  Their frames are built from the mcontext instead.
+ */
+static void
+forget_pending_syscall_contexts(thread_sig_info_t *info)
+{
+    for (int i = 1; i <= MAX_SIGNUM; i++) {
+        for (sigpending_t *p = info->sigpending[i]; p != NULL; p = p->next) {
+            p->use_sigcontext = false;
+            p->syscall_origin = PENDING_SYSCALL_NONE;
+        }
+    }
+}
+
 static bool
 execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
 {
@@ -8001,6 +8043,18 @@ execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
         LOG(THREAD, LOG_ASYNCH, 2,
             "%s: using sigcontext, not mcontext (syscall restart)\n", __FUNCTION__);
     } else {
+        sigpending_t *cont = pending_syscall_continuation_for(info, sig);
+        if (cont != NULL) {
+            kernel_ucontext_t *cont_uc = get_ucontext_from_rt_frame(&cont->rt_frame);
+            LOG(THREAD, LOG_ASYNCH, 2,
+                "%s: resuming at the syscall continuation of a queued signal\n",
+                __FUNCTION__);
+            dcontext->next_tag = canonicalize_pc_target(
+                dcontext, (app_pc)SIGCXT_FROM_UCXT(cont_uc)->SC_XIP);
+            ucontext_to_mcontext(mcontext, cont_uc);
+            IF_ARM(dr_set_isa_mode(
+                dcontext, get_pc_mode_from_cpsr(SIGCXT_FROM_UCXT(cont_uc)), NULL));
+        }
         /* copy currently-interrupted-context to frame's context, so we can
          * abandon the currently-interrupted context.
          */
@@ -8107,6 +8161,7 @@ execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
          * canonicalize_pc_target() will set the dcontext ISA mode for us.
          */
         dcontext->next_tag = canonicalize_pc_target(dcontext, mcontext->pc);
+        forget_pending_syscall_contexts(info);
         return true; /* don't try another signal */
     } else if (action == DR_SIGNAL_SUPPRESS ||
                (info->sighand->action[sig] != NULL &&
@@ -8148,6 +8203,7 @@ execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
      * location and convert to non-rt if necessary
      */
     copy_frame_to_stack(dcontext, info, sig, frame, xsp, true /*pending*/);
+    forget_pending_syscall_contexts(info);
     /* now point at the app's frame */
     sc = get_sigcontext_from_app_frame(info, sig, (void *)xsp);
 
