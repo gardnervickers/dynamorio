@@ -6797,6 +6797,21 @@ dr_redirect_entry(void *drcontext, app_pc pc)
 }
 
 DR_API
+void
+dr_keep_exclusive_reservation(void *drcontext, ptr_uint_t before, ptr_uint_t after)
+{
+#if defined(AARCH64) && defined(LINUX)
+    dcontext_t *dcontext = (dcontext_t *)drcontext;
+    CLIENT_ASSERT(dcontext != NULL && dcontext == get_thread_private_dcontext(),
+                  "dr_keep_exclusive_reservation(): drcontext must be the current "
+                  "thread's");
+    spill_state_t *state = &dcontext->local_state->spill_space;
+    if (after == before + 1 && state->ldstex_epoch == before)
+        state->ldstex_epoch = after;
+#endif
+}
+
+DR_API
 byte *
 dr_emit_redirect_entry_routine(void *drcontext, byte *pc, size_t size)
 {

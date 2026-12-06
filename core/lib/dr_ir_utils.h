@@ -978,6 +978,28 @@ dr_redirect_entry(void *drcontext, app_pc pc);
 
 DR_API
 /**
+ * Tells DR that a system call the client made itself, from a clean call, returned
+ * with the guest's exception-return epoch (\c TPIDRRO_EL0, which a Seedbox guest
+ * kernel advances on every return to user mode) moved from \p before, read just
+ * before the call, to \p after, read just after it.  Under -ldstex2cas a
+ * store-exclusive fails once that epoch has moved since its load-exclusive, as an
+ * exception return clears the exclusive monitor.  When nothing else returned to
+ * user mode in between (\p after is \p before plus one), the call cost no other
+ * task a chance to run user code on the one guest CPU, and a reservation the
+ * thread held at \p before is kept.  Otherwise nothing changes.
+ *
+ * A client whose own calls come between an application's load-exclusive and its
+ * store-exclusive, such as one that ends a block's budget there, would otherwise
+ * make that store fail each time, and a retry loop that ends a block between the
+ * two would never finish.
+ *
+ * \note AArch64 Linux only: does nothing on other platforms.
+ */
+void
+dr_keep_exclusive_reservation(void *drcontext, ptr_uint_t before, ptr_uint_t after);
+
+DR_API
+/**
  * Writes at \p pc, which has room for \p size bytes, the routine that enters the
  * code cache entry dr_redirect_entry() returned, and returns the end of what it
  * wrote, or NULL if it does not fit or a routine was written before: there is one
