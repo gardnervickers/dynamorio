@@ -5717,6 +5717,10 @@ if (UNIX)
       tobuild_ops(linux.a64_jit_patch_sites linux/a64_jit_patch_sites.c
         "-opt_speed -disable_traces -no_hw_cache_consistency -fake_ctr_dic -shared_ignorable_syscall_bbs" "")
       link_with_pthread(linux.a64_jit_patch_sites)
+      # A futex waiter woken during a synch-all flush that counted it parked.
+      tobuild_ops(linux.a64_park_flush_race linux/a64_park_flush_race.c
+        "-opt_speed -disable_traces -no_hw_cache_consistency -fake_ctr_dic -shared_ignorable_syscall_bbs" "")
+      link_with_pthread(linux.a64_park_flush_race)
     endif ()
   endif ()
 
