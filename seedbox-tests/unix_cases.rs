@@ -1006,3 +1006,15 @@ fn thread_directed_timer_signal_waits_for_its_thread() {
         &["timer thread directed rounds=2000", "OK"],
     );
 }
+
+/// A signal that lands on an exit stub's branch still interrupts the blocking
+/// syscall that the next fragment issues.
+#[test]
+fn signal_at_exit_stub_branch_interrupts_next_blocking_read() {
+    triplet(
+        "stub_branch_signal",
+        &["400000"],
+        1,
+        &["stub branch signal signals=400000", "OK"],
+    );
+}
