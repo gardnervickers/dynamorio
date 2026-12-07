@@ -7362,7 +7362,15 @@ main_signal_handler_C(byte *xsp)
         dcontext = GLOBAL_DCONTEXT;
     }
 
-    if (dynamo_exited && d_r_get_num_threads() > 1 && sig == SIGSEGV) {
+    if (dynamo_exited && d_r_get_num_threads() > 1 && sig == SIGSEGV &&
+        /* Our own probes fault on purpose and resume below.  A new thread's
+         * safe_read of the app's TLS (privload_tls_init()) runs under
+         * thread_initexit_lock, which the exit's synch with the other threads
+         * needs: exiting the thread there left the lock held forever.
+         */
+        !is_safe_read_ucxt(ucxt) &&
+        (dcontext == NULL || dcontext == GLOBAL_DCONTEXT ||
+         dcontext->try_except.try_except_state == NULL)) {
         /* PR 470957: this is almost certainly a race so just squelch it.
          * We live w/ the risk that it was holding a lock our release-build
          * exit code needs.

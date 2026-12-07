@@ -982,3 +982,15 @@ fn two_signals_at_one_interrupted_read_settle_it_once() {
         &["pending restart order iterations=2000", "OK"],
     );
 }
+
+/// A process exits while other threads keep creating threads: a new thread
+/// caught between its clone and its initialization must not hold up the exit.
+#[test]
+fn process_exit_while_threads_are_being_created() {
+    triplet(
+        "exit_during_clone",
+        &["50"],
+        1,
+        &["exit during clone rounds=50", "OK"],
+    );
+}

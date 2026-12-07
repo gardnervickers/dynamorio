@@ -2288,8 +2288,14 @@ dynamo_thread_init(byte *dstack_in, priv_mcontext_t *mc, void *os_data,
      * clean up, initializing this thread then would be dangerous, better to
      * wait here for the app to die.
      */
-    /* under current implementation of process exit, can happen only under
-     * debug build, or app_start app_exit interface */
+    /* This happens in a release build too: without -synch_at_exit, process exit
+     * sets dynamo_exited before it synchs with the other threads, and that synch
+     * waits while uninit_thread_count is nonzero.  A new thread parked here does
+     * not initialize, so it stops counting itself while it waits (under
+     * thread_initexit_lock, which the synch holds when it reads the count);
+     * natively the exit kills it wherever it is.
+     */
+    IF_UNIX(bool uncounted = false;)
     while (dynamo_exited) {
         /* logging should be safe, though might not actually result in log
          * message */
@@ -2297,12 +2303,23 @@ dynamo_thread_init(byte *dstack_in, priv_mcontext_t *mc, void *os_data,
                          "Thread %d reached initialization point while dynamo exiting, "
                          "waiting for app to exit\n",
                          d_r_get_thread_id()););
+#ifdef UNIX
+        if (dstack_in != NULL && !uncounted) {
+            ASSERT(uninit_thread_count > 0);
+            ATOMIC_DEC(int, uninit_thread_count);
+            uncounted = true;
+        }
+#endif
         d_r_mutex_unlock(&thread_initexit_lock);
         os_thread_yield();
         /* just in case we want to support exited and then restarted at some
          * point */
         d_r_mutex_lock(&thread_initexit_lock);
     }
+#ifdef UNIX
+    if (uncounted)
+        ATOMIC_INC(int, uninit_thread_count);
+#endif
 
     if (is_thread_initialized()) {
         d_r_mutex_unlock(&thread_initexit_lock);

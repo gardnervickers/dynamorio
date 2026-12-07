@@ -4,7 +4,7 @@ set(unix_shared clean_call_pending signal_disposition sigstop_concurrent restart
     pending_fork_signalfd sigsys_call_addr clone_mask vfork_exit
     timer_sigwait timer_signal_loss sigtimedwait sigtimedwait_queued
     suspend_signal_sharing stopcont_signals safespot_storm stop_sleep timer_order sleep_subject waits pid1 eagain flush_eintr process_stack process_stress spawnjit sigext vfork_flush sigchld_flags
-    pending_restart_order)
+    pending_restart_order exit_during_clone)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     list(APPEND unix_shared signal_abi_aarch64 sigregs srsample signal_model)
 else()
