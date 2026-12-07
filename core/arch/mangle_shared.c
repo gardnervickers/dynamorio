@@ -1073,8 +1073,7 @@ mangle_syscall(dcontext_t *dcontext, instrlist_t *ilist, uint flags, instr_t *in
 
 #    if defined(LINUX) && defined(AARCH64)
     bool check_number = false;
-    if (dcontext != GLOBAL_DCONTEXT && dcontext->syscall_check_pc != NULL &&
-        dcontext->syscall_check_pc == instr_get_raw_bits(instr)) {
+    if (TEST(INSTR_CHECK_SYSCALL_NUMBER, instr->flags)) {
         /* bb building ended this block at a syscall whose number x8 holds only at
          * run time.  Run it here if the number is ignorable; else leave for
          * d_r_dispatch() exactly as a block ending in a non-ignorable syscall
@@ -1095,7 +1094,6 @@ mangle_syscall(dcontext_t *dcontext, instrlist_t *ilist, uint flags, instr_t *in
         opnd_t x0 = opnd_create_reg(DR_REG_X0), x1 = opnd_create_reg(DR_REG_X1);
         opnd_t x8 = opnd_create_reg(DR_REG_X8);
         check_number = true;
-        dcontext->syscall_check_pc = NULL;
         PRE(ilist, instr, instr_create_save_to_tls(dcontext, DR_REG_X0, TLS_REG0_SLOT));
         PRE(ilist, instr, instr_create_save_to_tls(dcontext, DR_REG_X1, TLS_REG1_SLOT));
         PRE(ilist, instr,

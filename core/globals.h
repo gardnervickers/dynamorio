@@ -1091,10 +1091,6 @@ struct _dcontext_t {
      */
     app_pc icache_pending_start;
     app_pc icache_pending_end;
-    /* The syscall whose block bb building just chose to end with an in-cache test
-     * of its run-time number (-check_unknown_syscalls), for mangle_syscall().
-     */
-    app_pc syscall_check_pc;
 #endif
 };
 
