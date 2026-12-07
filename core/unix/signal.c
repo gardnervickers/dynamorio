@@ -5807,6 +5807,41 @@ interrupted_at_inlined_syscall(dcontext_t *dcontext, fragment_t *f,
     return at_syscall;
 }
 
+#ifdef AARCH64
+/* An exit stub loads its target into x1 and then branches to it ("ldr x1, ...;
+ * br x1").  If a signal arrives between the two, unlinking the stub
+ * (unlink_fragment_for_signal()) cannot change where the branch goes: x1 already
+ * holds the linked target.  For an indirect exit that is the IBL routine, whose hit
+ * enters the next fragment directly; if that one issues an inlined syscall that
+ * blocks, it waits with our signal queued and blocked in the kernel, forever.  Back
+ * up to the load, so that it reads the unlinked target.
+ */
+static void
+rewind_exit_stub_branch(dcontext_t *dcontext, fragment_t *f, sigcontext_t *sc)
+{
+    uint *pc = (uint *)sc->SC_XIP;
+    if (!ALIGNED(pc, sizeof(uint)) || (byte *)pc <= f->start_pc ||
+        (byte *)pc >= f->start_pc + f->size || *pc != (0xd61f0000 | 1 << 5) /* br x1 */)
+        return;
+    uint prev = *(pc - 1);
+    if ((prev & 0xffc0001f) != 0xf9400001 /* ldr x1, [xn, #imm] */ &&
+        (prev & 0xff00001f) != 0x58000001 /* ldr x1, <literal> */)
+        return;
+    for (linkstub_t *l = FRAGMENT_EXIT_STUBS(f); l != NULL; l = LINKSTUB_NEXT_EXIT(l)) {
+        if (!EXIT_HAS_LOCAL_STUB(l->flags, f->flags))
+            continue;
+        cache_pc stub = EXIT_STUB_PC(dcontext, f, l);
+        /* Stubs follow the body: the branch is in a stub if it is past the first. */
+        if ((byte *)pc > stub) {
+            LOG(THREAD, LOG_ASYNCH, 2,
+                "\tinterrupted at an exit stub's branch: re-running its load\n");
+            sc->SC_XIP = (ptr_uint_t)(pc - 1);
+            return;
+        }
+    }
+}
+#endif
+
 void
 signal_cache_exit(dcontext_t *dcontext)
 {
@@ -6423,6 +6458,9 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                             ASSERT(info->interrupted == NULL || info->interrupted == f);
                         }
                     }
+#ifdef AARCH64
+                    rewind_exit_stub_branch(dcontext, f, sc);
+#endif
                 }
             }
         } else {
@@ -11170,6 +11208,9 @@ handle_nudge_signal(dcontext_t *dcontext, kernel_siginfo_t *siginfo,
         if (f != NULL) {
             if (unlink_fragment_for_signal(dcontext, f, (byte *)sc->SC_XIP))
                 dcontext->interrupted_for_nudge = f;
+#ifdef AARCH64
+            rewind_exit_stub_branch(dcontext, f, sc);
+#endif
         }
     }
 
