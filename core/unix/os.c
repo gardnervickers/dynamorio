@@ -8122,8 +8122,20 @@ static void
 os_vfork_post(dcontext_t *dcontext)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    /* Only this thread sets vfork_waiting, and a synch-all skips us only while it
+     * is set, so after any other clone there is nothing to do.  Do not take our
+     * own suspend_lock then: a synch-all's suspend signal sent just before can land
+     * while we hold it, and the synch-all would then wait forever for that lock to
+     * resume us (seen as an exit-time hang on x86-64 after thread-creating clones).
+     */
+    if (!ostd->vfork_waiting) {
+        ASSERT(ostd->vfork_skips == 0);
+        return;
+    }
+    /* Likewise, keep our suspend signal blocked while we hold suspend_lock. */
+    kernel_sigset_t prev_set;
+    signal_block_suspend(&prev_set);
     d_r_mutex_lock(&ostd->suspend_lock);
-    bool waited = ostd->vfork_waiting;
     ostd->vfork_waiting = false;
     /* A fork releases all_threads_synch_lock before entering the kernel, but
      * does not resume its synchronized threads until os_fork_post. Waiting on
@@ -8135,12 +8147,13 @@ os_vfork_post(dcontext_t *dcontext)
     while (ostd->vfork_skips > 0) {
         int skips = ostd->vfork_skips;
         d_r_mutex_unlock(&ostd->suspend_lock);
+        signal_restore_kernel_mask(&prev_set);
         ksynch_wait(&ostd->vfork_skips, skips, 0);
+        signal_block_suspend(NULL);
         d_r_mutex_lock(&ostd->suspend_lock);
     }
     d_r_mutex_unlock(&ostd->suspend_lock);
-    if (!waited)
-        return;
+    signal_restore_kernel_mask(&prev_set);
     d_r_mutex_lock(&all_threads_synch_lock);
     d_r_mutex_unlock(&all_threads_synch_lock);
     set_synch_state(dcontext, THREAD_SYNCH_NONE);

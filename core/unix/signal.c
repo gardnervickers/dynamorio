@@ -483,6 +483,21 @@ signal_is_fault(dcontext_t *dcontext, int sig, byte *pc, byte *xsp,
     }
 }
 
+void
+signal_block_suspend(kernel_sigset_t *oset)
+{
+    kernel_sigset_t set;
+    kernel_sigemptyset(&set);
+    kernel_sigaddset(&set, SUSPEND_SIGNAL);
+    sigprocmask_syscall(SIG_BLOCK, &set, oset, sizeof(set));
+}
+
+void
+signal_restore_kernel_mask(kernel_sigset_t *set)
+{
+    sigprocmask_syscall(SIG_SETMASK, set, NULL, sizeof(*set));
+}
+
 #ifdef LINUX
 /* A POSIX timer's signal (SI_TIMER) names its timer (si_timerid) but not whether
  * it was created with SIGEV_THREAD_ID, which sends it to one thread like tgkill.

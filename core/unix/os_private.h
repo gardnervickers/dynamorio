@@ -538,6 +538,14 @@ signal_set_mask(dcontext_t *dcontext, kernel_sigset_t *sigset);
 void
 signal_note_timer_created(int timer_id, bool thread_directed);
 
+/* Blocks SUSPEND_SIGNAL in the kernel, saving the prior mask in *oset if non-NULL. */
+void
+signal_block_suspend(kernel_sigset_t *oset);
+
+/* Installs set as the kernel mask (e.g., one saved by signal_block_suspend()). */
+void
+signal_restore_kernel_mask(kernel_sigset_t *set);
+
 void
 os_terminate_via_signal(dcontext_t *dcontext, terminate_flags_t flags, int sig);
 
