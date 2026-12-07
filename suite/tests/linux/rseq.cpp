@@ -1366,6 +1366,61 @@ test_rseq_cmpxchg(void)
 }
 #endif
 
+#ifdef AARCH64
+/* i#8136: a committing store with a second destination: cas writes the compare
+ * register as well as memory.  It is encoded directly so the test needs no LSE flags
+ * (cas w1, w2, [x3]).
+ */
+static void
+test_rseq_cas(void)
+{
+    volatile struct rseq *reg_rseq = get_my_rseq();
+    __u32 id = RSEQ_CPU_ID_UNINITIALIZED;
+    int dummy = 0;
+    __asm__ __volatile__(
+        /* clang-format off */ /* (avoid indenting next few lines) */
+        RSEQ_ADD_TABLE_ENTRY(cas, 2f, 3f, 4f)
+        /* clang-format on */
+
+        "6:\n\t"
+        /* Store the entry into the ptr. */
+        "adrp x0, rseq_cs_cas\n\t"
+        "add x0, x0, :lo12:rseq_cs_cas\n\t"
+        "str x0, %[rseq_cs]\n\t"
+        /* Test a register input to the sequence. */
+        "ldr w0, %[cpu_id]\n\t"
+        "mov x3, %[dummy_addr]\n\t"
+
+        /* Restartable sequence ending in cas. */
+        "2:\n\t"
+        "str w0, %[id]\n\t"
+        "mov w1, #0\n\t"
+        "mov w2, #1\n\t"
+        /* It doesn't matter whether the cas succeeds or not. */
+        ".inst 0x88a17c62\n\t" /* cas w1, w2, [x3] */
+
+        /* Post-commit. */
+        "3:\n\t"
+        "b 5f\n\t"
+
+        /* Abort handler. */
+        /* clang-format off */ /* (avoid indenting next few lines) */
+        ".long " STRINGIFY(RSEQ_SIG) "\n\t"
+        "4:\n\t"
+        "b 6b\n\t"
+
+        /* Clear the ptr. */
+        "5:\n\t"
+        "str xzr, %[rseq_cs]\n\t"
+        /* clang-format on */
+
+        : [rseq_cs] "=m"(reg_rseq->rseq_cs), [id] "=m"(id)
+        : [cpu_id] "m"(reg_rseq->cpu_id), [dummy_addr] "r"(&dummy)
+        : "x0", "x1", "x2", "x3", "memory");
+    assert(id != RSEQ_CPU_ID_UNINITIALIZED);
+}
+#endif
+
 #ifdef RSEQ_TEST_ATTACH
 void *
 rseq_thread_loop(void *arg)
@@ -1590,6 +1645,9 @@ main()
 #ifdef X86
         /* Test committing stores with side effects. */
         test_rseq_cmpxchg();
+#endif
+#ifdef AARCH64
+        test_rseq_cas();
 #endif
 #ifdef RSEQ_TEST_ATTACH
         /* Detach while the thread is in its rseq region loop. */
