@@ -534,6 +534,10 @@ init_thread_with_shared_siginfo(priv_mcontext_t *mc, dcontext_t *takeover_dc);
 void
 signal_set_mask(dcontext_t *dcontext, kernel_sigset_t *sigset);
 
+/* Linux only. */
+void
+signal_note_timer_created(int timer_id, bool thread_directed);
+
 void
 os_terminate_via_signal(dcontext_t *dcontext, terminate_flags_t flags, int sig);
 

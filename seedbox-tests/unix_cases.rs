@@ -994,3 +994,15 @@ fn process_exit_while_threads_are_being_created() {
         &["exit during clone rounds=50", "OK"],
     );
 }
+
+/// A SIGEV_THREAD_ID timer's signal stays with its thread while that thread
+/// blocks it, even when another thread has it unblocked.
+#[test]
+fn thread_directed_timer_signal_waits_for_its_thread() {
+    triplet(
+        "timer_thread_directed",
+        &["2000"],
+        1,
+        &["timer thread directed rounds=2000", "OK"],
+    );
+}

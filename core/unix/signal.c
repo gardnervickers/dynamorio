@@ -483,6 +483,36 @@ signal_is_fault(dcontext_t *dcontext, int sig, byte *pc, byte *xsp,
     }
 }
 
+#ifdef LINUX
+/* A POSIX timer's signal (SI_TIMER) names its timer (si_timerid) but not whether
+ * it was created with SIGEV_THREAD_ID, which sends it to one thread like tgkill.
+ * We note each timer's kind as it is created (post_system_call()), in a
+ * small table keyed by timer id that our signal handler reads without locks: a
+ * slot holds the id in the high half, and in the low half 1 (valid) plus 2 if the
+ * timer is thread-directed.  A timer we did not see, or whose slot another id has
+ * since taken, counts as process-directed, as before.
+ */
+#    define TIMER_KIND_SLOTS 1024
+static volatile uint64 timer_kind[TIMER_KIND_SLOTS] __attribute__((aligned(8)));
+
+void
+signal_note_timer_created(int timer_id, bool thread_directed)
+{
+    uint64 val = ((uint64)(uint)timer_id << 32) | 1 | (thread_directed ? 2 : 0);
+    ATOMIC_8BYTE_ALIGNED_WRITE(&timer_kind[(uint)timer_id % TIMER_KIND_SLOTS], val,
+                               false);
+}
+
+static bool
+timer_signal_is_thread_directed(kernel_siginfo_t *info)
+{
+    uint id = (uint)info->si_timerid;
+    uint64 val;
+    ATOMIC_8BYTE_ALIGNED_READ(&timer_kind[id % TIMER_KIND_SLOTS], &val);
+    return (val >> 32) == id && TEST(1, val) && TEST(2, val);
+}
+#endif
+
 static bool
 signal_is_process_wide(dcontext_t *dcontext, kernel_siginfo_t *info, byte *pc, byte *xsp)
 {
@@ -522,7 +552,7 @@ signal_is_process_wide(dcontext_t *dcontext, kernel_siginfo_t *info, byte *pc, b
             dcontext->sys_num == SYS_rt_tgsigqueueinfo)
             return false;
         return true;
-    case SI_TIMER: return true;
+    case SI_TIMER: return !timer_signal_is_thread_directed(info);
     case SI_MESGQ: return true;
     case SI_ASYNCIO: return true;
     case SI_SIGIO: return true;

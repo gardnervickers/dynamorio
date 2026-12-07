@@ -5531,6 +5531,9 @@ ignorable_system_call_normalized(int num)
 #endif
     case SYS_setitimer:
     case SYS_getitimer:
+#ifdef LINUX
+    case SYS_timer_create:
+#endif
 #ifdef MACOS
     case SYS_close_nocancel:
 #endif
@@ -9495,6 +9498,11 @@ pre_system_call(dcontext_t *dcontext)
     }
 
 #ifdef LINUX
+    case SYS_timer_create:
+        /* save for post */
+        dcontext->sys_param1 = sys_param(dcontext, 1);
+        dcontext->sys_param2 = sys_param(dcontext, 2);
+        break;
     case SYS_madvise:
         /* save for post */
         dcontext->sys_param0 = sys_param(dcontext, 0);
@@ -10246,6 +10254,26 @@ post_system_call(dcontext_t *dcontext)
         break;
     }
 #ifdef LINUX
+    case SYS_timer_create: {
+        /* Note whether the timer's signal goes to one thread (SIGEV_THREAD_ID),
+         * so our handler does not hand it to another (signal_is_process_wide()).
+         * A NULL sigevent means SIGEV_SIGNAL to the process.
+         */
+        struct {
+            ptr_int_t value;
+            int signo;
+            int notify;
+        } sev;
+        int timer_id;
+        if (success &&
+            d_r_safe_read((void *)dcontext->sys_param2, sizeof(timer_id), &timer_id)) {
+            bool thread_directed = dcontext->sys_param1 != 0 &&
+                d_r_safe_read((void *)dcontext->sys_param1, sizeof(sev), &sev) &&
+                TEST(4 /*SIGEV_THREAD_ID*/, sev.notify);
+            signal_note_timer_created(timer_id, thread_directed);
+        }
+        break;
+    }
     case SYS_madvise: {
         int advice = (int)dcontext->sys_param2;
         app_pc addr = (app_pc)dcontext->sys_param0;
