@@ -2421,10 +2421,10 @@ bb_process_syscall(dcontext_t *dcontext, build_bb_t *bb)
      * the signal barrier send a thread that must not run it in the cache.
      */
     if (sysnum == -1 && DYNAMO_OPTION(check_unknown_syscalls) &&
-        DYNAMO_OPTION(ignore_syscalls) && !instrument_has_syscall_filter() && instr_get_opcode(bb->instr) == OP_svc &&
-        bb->instr_start != bb->start_pc && dcontext != GLOBAL_DCONTEXT) {
+        DYNAMO_OPTION(ignore_syscalls) && !instrument_has_syscall_filter() &&
+        instr_get_opcode(bb->instr) == OP_svc && bb->instr_start != bb->start_pc) {
         BBPRINT(bb, 3, "syscall number set at run time: testing it in the cache\n");
-        dcontext->syscall_check_pc = bb->instr_start;
+        bb->instr->flags |= INSTR_CHECK_SYSCALL_NUMBER;
         return false; /* end bb after the syscall */
     }
 #endif

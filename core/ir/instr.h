@@ -174,6 +174,13 @@ enum {
      * the label note field DR_NOTE_RSEQ now survives encoding.
      */
     INSTR_RSEQ_ENDPOINT = 0x01000000,
+    /* On an app syscall instr, from bb building to mangling (AArch64): bb building
+     * found its number set only at run time and ended the block after it, and
+     * mangle_syscall() tests the number in the cache (-check_unknown_syscalls), as
+     * INSTR_SHARED_SYSCALL tells x86 mangling on Windows.  INSTR_RSEQ_ENDPOINT's
+     * value is used only in instrlist_t.flags.
+     */
+    INSTR_CHECK_SYSCALL_NUMBER = 0x01000000,
 #endif
 
     /* This enum is also used for INSTR_OUR_MANGLING_EPILOGUE. Its semantics are
