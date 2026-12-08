@@ -6891,16 +6891,6 @@ dr_reserve_x18(uint app_value_offs, reg_t initial_value)
 }
 
 DR_API
-app_pc
-dr_fragment_tag_at(void *drcontext, byte *cache_pc)
-{
-    dcontext_t *dcontext = (dcontext_t *)drcontext;
-    fragment_t wrapper;
-    fragment_t *f = fragment_pclookup(dcontext, cache_pc, &wrapper);
-    return f == NULL ? NULL : f->tag;
-}
-
-DR_API
 byte *
 dr_redirect_native_target(void *drcontext)
 {

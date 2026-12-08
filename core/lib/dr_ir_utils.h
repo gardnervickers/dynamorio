@@ -1058,15 +1058,6 @@ DR_API
 bool
 dr_reserve_x18(uint app_value_offs, reg_t initial_value);
 
-DR_API
-/**
- * Returns the tag of the fragment containing code cache address \p cache_pc, or
- * NULL if none does.  This walks the cache unit, so it is meant for rare paths.
- * \note May only be called from a clean call from the cache.
- */
-app_pc
-dr_fragment_tag_at(void *drcontext, byte *cache_pc);
-
 /** Flags to request non-default preservation of state in a clean call */
 #define SPILL_SLOT_REDIRECT_NATIVE_TGT SPILL_SLOT_1
 
