@@ -1903,20 +1903,21 @@ mangle_rseq_finalize(dcontext_t *dcontext, instrlist_t *ilist, fragment_t *f)
 
 #ifdef AARCH64
 /* Whether an A64 instruction may name general register reg, from its encoding
- * alone, when its raw bits are valid (unmodified since decoding): false is
- * exact, true means "ask instr_uses_reg()".  Every general register operand is
- * one of the four 5-bit fields at bits 0, 5, 10 and 16, except the second of a
- * register pair (CASP and the like: the field names the even first register)
- * and LD64B/ST64B's eight consecutive registers (in the 0xf8208000 class, with
- * SWP and some atomics).  Block building asks this of every instruction, and a
- * full operand scan costs far more than the test.
+ * alone, when it is decoded and its raw bits are valid (unmodified since
+ * decoding): false is exact, true means "ask instr_uses_reg()".  Every general
+ * register operand is one of the four 5-bit fields at bits 0, 5, 10 and 16,
+ * except the second of a register pair (CASP and the like: the field names the
+ * even first register) and LD64B/ST64B's eight consecutive registers (in the
+ * 0xf8208000 class, with SWP and some atomics).  Block building asks this of
+ * every instruction, and a full operand scan costs far more than the test.
  */
 static inline bool
 raw_a64_may_name_gpr(instr_t *instr, reg_id_t reg)
 {
     uint word, num;
-    if (!instr_raw_bits_valid(instr) || instr->length != AARCH64_INSTR_SIZE ||
-        reg < DR_REG_X0 || reg > DR_REG_X30)
+    /* See raw_a64_may_be_pc_relative() on why an undecoded instr is scanned. */
+    if (!instr_raw_bits_valid(instr) || !instr_operands_valid(instr) ||
+        instr->length != AARCH64_INSTR_SIZE || reg < DR_REG_X0 || reg > DR_REG_X30)
         return true;
     word = *(uint *)instr->bytes;
     num = reg - DR_REG_X0;
@@ -1931,14 +1932,24 @@ raw_a64_may_name_gpr(instr_t *instr, reg_id_t reg)
 }
 
 /* Whether an A64 instruction may have a PC-relative data operand, from its
- * encoding alone when its raw bits are valid: only ADR, ADRP and the literal
- * loads (LDR, LDRSW, PRFM and the SIMD LDR) have one.
+ * encoding alone when it is decoded and its raw bits are valid: only ADR, ADRP
+ * and the literal loads (LDR, LDRSW, PRFM and the SIMD LDR) have one.
+ *
+ * An instr whose operands are not decoded is left to the scan, which decodes
+ * it.  Its raw bits need not be what its opcode says: the rseq abort
+ * signature (mangle_rseq_insert_native_sequence()) is an OP_nop carrying the
+ * signature word as raw bits.  That decode, which clears its "our mangling"
+ * flag, is what lets translation step over the signature: kept as our mangling
+ * and decoded later (as an OP_brk), it is an unsupported mangle instr, and a
+ * thread at a pc after it in the rseq block has no full state.  A decoded
+ * instr's scan has no such effect, so skipping it changes nothing.
  */
 static inline bool
 raw_a64_may_be_pc_relative(instr_t *instr)
 {
     uint word;
-    if (!instr_raw_bits_valid(instr) || instr->length != AARCH64_INSTR_SIZE)
+    if (!instr_raw_bits_valid(instr) || !instr_operands_valid(instr) ||
+        instr->length != AARCH64_INSTR_SIZE)
         return true;
     word = *(uint *)instr->bytes;
     return (word & 0x1f000000) == 0x10000000 || (word & 0x3b000000) == 0x18000000;
