@@ -54,7 +54,11 @@ enum {
     TRANSLATE_IDENTICAL = 0x0001,    /* otherwise contiguous */
     TRANSLATE_OUR_MANGLING = 0x0002, /* added by our own mangling (PR 267260) */
     TRANSLATE_CLEAN_CALL = 0x0004,   /* Added by our own mangling. */
-};                                   /* no typedef b/c we need ushort not int */
+    /* A mangling epilogue (instr_is_our_mangling_epilogue()), which translation
+     * emulates forward from the thread's pc.  Recorded on AArch64 only.
+     */
+    TRANSLATE_OUR_MANGLING_EPILOGUE = 0x0008,
+}; /* no typedef b/c we need ushort not int */
 
 /* Translation table entry (case 3559).
  * PR 299783: for now we only support pc translation, not full arbitrary reg

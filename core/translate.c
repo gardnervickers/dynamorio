@@ -138,7 +138,8 @@ instr_is_syscall_number_check(instr_t *inst, translate_walk_t *walk)
             walk->reg_spill_offs[reg - REG_START_SPILL] == UINT_MAX)
             return false;
     }
-    for (instr_t *next = instr_get_next(inst); next != NULL; next = instr_get_next(next)) {
+    for (instr_t *next = instr_get_next(inst); next != NULL;
+         next = instr_get_next(next)) {
         if (instr_is_label(next))
             continue;
         if (instr_get_translation(next) != instr_get_translation(inst))
@@ -749,6 +750,19 @@ translate_walk_good_state(dcontext_t *tdcontext, translate_walk_t *walk,
  * translate_walk_t mechanism instead, in which case this function can be removed.
  */
 static void
+emulate_epilogue_instr(dcontext_t *tdcontext, instr_t *inst, priv_mcontext_t *mc)
+{
+    /* The only branch in an epilogue is the host-only retry after a physical
+     * store exclusive, which we treat as not taken: the store's status is the
+     * application's result (see mangle_exclusive_store()).
+     */
+    if (instr_get_opcode(inst) == OP_cbnz)
+        return;
+    if (!d_r_emulate_instr(tdcontext, inst, mc))
+        ASSERT(false && "emulate_epilogue emulation failed");
+}
+
+static void
 emulate_epilogue(dcontext_t *tdcontext, priv_mcontext_t *mc, instr_t *first_inst)
 {
     app_pc translation = instr_get_translation(first_inst);
@@ -759,15 +773,29 @@ emulate_epilogue(dcontext_t *tdcontext, priv_mcontext_t *mc, instr_t *first_inst
         if (!instr_is_our_mangling_epilogue(inst) ||
             instr_get_translation(inst) != translation)
             break;
-        /* The only branch in an epilogue is the host-only retry after a physical
-         * store exclusive, which we treat as not taken: the store's status is the
-         * application's result (see mangle_exclusive_store()).
-         */
-        if (instr_get_opcode(inst) == OP_cbnz)
-            continue;
-        if (!d_r_emulate_instr(tdcontext, inst, mc))
-            ASSERT(false && "emulate_epilogue emulation failed");
+        emulate_epilogue_instr(tdcontext, inst, mc);
     }
+}
+
+/* emulate_epilogue() for a stored table: the epilogue is the code from pc to end,
+ * the end of its table entry (TRANSLATE_OUR_MANGLING_EPILOGUE).
+ */
+static void
+emulate_epilogue_from_cache(dcontext_t *tdcontext, priv_mcontext_t *mc, byte *pc,
+                            byte *end)
+{
+    instr_t inst;
+    instr_init(tdcontext, &inst);
+    while (pc < end) {
+        instr_reset(tdcontext, &inst);
+        pc = decode(tdcontext, pc, &inst);
+        if (pc == NULL) {
+            ASSERT(false && "emulate_epilogue_from_cache decode failed");
+            break;
+        }
+        emulate_epilogue_instr(tdcontext, &inst, mc);
+    }
+    instr_free(tdcontext, &inst);
 }
 #endif /* AARCH64 */
 
@@ -997,6 +1025,7 @@ recreate_app_state_from_info(dcontext_t *tdcontext, const translation_info_t *in
     cache_pc target_cache = mc->pc;
     uint i;
     bool contig = true, ours = false, in_clean_call = false;
+    IF_AARCH64(bool epilogue = false;)
     recreate_success_t res = (just_pc ? RECREATE_SUCCESS_PC : RECREATE_SUCCESS_STATE);
     instr_t instr;
     translate_walk_t walk;
@@ -1033,6 +1062,8 @@ recreate_app_state_from_info(dcontext_t *tdcontext, const translation_info_t *in
             contig = !TEST(TRANSLATE_IDENTICAL, info->translation[i].flags);
             ours = TEST(TRANSLATE_OUR_MANGLING, info->translation[i].flags);
             in_clean_call = TEST(TRANSLATE_CLEAN_CALL, info->translation[i].flags);
+            IF_AARCH64(epilogue = TEST(TRANSLATE_OUR_MANGLING_EPILOGUE,
+                                       info->translation[i].flags);)
             i++;
         }
 
@@ -1132,7 +1163,22 @@ recreate_app_state_from_info(dcontext_t *tdcontext, const translation_info_t *in
         }
     }
 
-    if (!just_pc)
+    bool emulated = false;
+#ifdef AARCH64
+    if (!just_pc && epilogue) {
+        /* As translate_walk_restore() does with a list, emulate the epilogue
+         * forward from the thread's pc: its spills cannot be tracked in
+         * translation order when there is one epilogue per path, as out of the
+         * run-time syscall-number test, and the walk has passed the other path's.
+         */
+        emulate_epilogue_from_cache(tdcontext, mc, target_cache,
+                                    i < info->num_entries
+                                        ? start_cache + info->translation[i].cache_offs
+                                        : end_cache);
+        emulated = true;
+    }
+#endif
+    if (!just_pc && !emulated)
         answer = translate_walk_restore(tdcontext, &walk, &instr, answer);
     answer = translate_restore_special_cases(tdcontext, answer);
     LOG(THREAD_GET, LOG_INTERP, 2, "recreate_app -- found ok pc " PFX "\n", answer);
@@ -2205,7 +2251,7 @@ translation_info_code_copy(const translation_info_t *info)
 static inline void
 set_translation(dcontext_t *dcontext, translation_entry_t **entries, uint *num_entries,
                 uint entry, ushort cache_offs, app_pc app, bool identical,
-                bool our_mangling, bool in_clean_call)
+                bool our_mangling, bool in_clean_call, bool epilogue)
 {
     if (entry >= *num_entries) {
         /* alloc new arrays 2x as big */
@@ -2223,9 +2269,12 @@ set_translation(dcontext_t *dcontext, translation_entry_t **entries, uint *num_e
         (*entries)[entry].flags |= TRANSLATE_OUR_MANGLING;
     if (in_clean_call)
         (*entries)[entry].flags |= TRANSLATE_CLEAN_CALL;
-    LOG(THREAD, LOG_FRAGMENT, 4, "\tset_translation: %d +%5d => " PFX " %s%s%s\n", entry,
-        cache_offs, app, identical ? "identical" : "contiguous",
-        our_mangling ? " ours" : "", in_clean_call ? " call" : "");
+    if (epilogue)
+        (*entries)[entry].flags |= TRANSLATE_OUR_MANGLING_EPILOGUE;
+    LOG(THREAD, LOG_FRAGMENT, 4, "\tset_translation: %d +%5d => " PFX " %s%s%s%s\n",
+        entry, cache_offs, app, identical ? "identical" : "contiguous",
+        our_mangling ? " ours" : "", in_clean_call ? " call" : "",
+        epilogue ? " epilogue" : "");
 }
 
 void
@@ -2236,14 +2285,17 @@ translation_info_print(const translation_info_t *info, cache_pc start, file_t fi
     ASSERT(file != INVALID_FILE);
     print_file(file, "translation info " PFX "\n", info);
     for (i = 0; i < info->num_entries; i++) {
-        print_file(file, "\t%d +%5d == " PFX " => " PFX " %s%s%s\n", i,
+        print_file(file, "\t%d +%5d == " PFX " => " PFX " %s%s%s%s\n", i,
                    info->translation[i].cache_offs,
                    start + info->translation[i].cache_offs, info->translation[i].app,
                    TEST(TRANSLATE_IDENTICAL, info->translation[i].flags) ? "identical"
                                                                          : "contiguous",
                    TEST(TRANSLATE_OUR_MANGLING, info->translation[i].flags) ? " ours"
                                                                             : "",
-                   TEST(TRANSLATE_CLEAN_CALL, info->translation[i].flags) ? " call" : "");
+                   TEST(TRANSLATE_CLEAN_CALL, info->translation[i].flags) ? " call" : "",
+                   TEST(TRANSLATE_OUR_MANGLING_EPILOGUE, info->translation[i].flags)
+                       ? " epilogue"
+                       : "");
     }
 }
 
@@ -2337,7 +2389,8 @@ record_translation_info(dcontext_t *dcontext, fragment_t *f, instrlist_t *existi
     if (fragment_prefix_size(f->flags) > 0) {
         ASSERT(f->start_pc < cpc);
         set_translation(dcontext, &entries, &num_entries, i, 0, f->tag,
-                        true /*identical*/, true /*our mangling*/, false /*!call*/);
+                        true /*identical*/, true /*our mangling*/, false /*!call*/,
+                        false /*!epilogue*/);
         last_translation = f->tag;
         last_contig = false;
         i++;
@@ -2349,6 +2402,11 @@ record_translation_info(dcontext_t *dcontext, fragment_t *f, instrlist_t *existi
     for (inst = instrlist_first(ilist); inst; inst = instr_get_next(inst)) {
         app_pc app = instr_get_translation(inst);
         uint prev_i = i;
+        /* A stored table keeps the epilogue marks that translation needs to emulate
+         * an AArch64 epilogue on whichever path reached the pc, such as each path's
+         * restores out of the run-time syscall-number test (mangle_syscall()).
+         */
+        bool epilogue = IF_AARCH64_ELSE(instr_is_our_mangling_epilogue(inst), false);
         /* Should only be NULL for meta-code added by a client.
          * We preserve the NULL so our translation routines know to not
          * let this be a thread relocation point
@@ -2388,7 +2446,7 @@ record_translation_info(dcontext_t *dcontext, fragment_t *f, instrlist_t *existi
                 } else {
                     set_translation(dcontext, &entries, &num_entries, i,
                                     (ushort)(cpc - f->start_pc), app, true /*identical*/,
-                                    instr_is_our_mangling(inst), in_clean_call);
+                                    instr_is_our_mangling(inst), in_clean_call, epilogue);
                     i++;
                 }
                 last_contig = false;
@@ -2399,7 +2457,7 @@ record_translation_info(dcontext_t *dcontext, fragment_t *f, instrlist_t *existi
                  */
                 set_translation(dcontext, &entries, &num_entries, i,
                                 (ushort)(cpc - f->start_pc), app, false /*contig*/,
-                                instr_is_our_mangling(inst), in_clean_call);
+                                instr_is_our_mangling(inst), in_clean_call, epilogue);
                 last_contig = true;
                 i++;
             } /* else, contig continues */
@@ -2422,7 +2480,7 @@ record_translation_info(dcontext_t *dcontext, fragment_t *f, instrlist_t *existi
                     /* probably a follow-ubr, so create a new contig entry */
                     set_translation(dcontext, &entries, &num_entries, i,
                                     (ushort)(cpc - f->start_pc), app, false /*contig*/,
-                                    instr_is_our_mangling(inst), in_clean_call);
+                                    instr_is_our_mangling(inst), in_clean_call, epilogue);
                     last_contig = true;
                     i++;
                 }
@@ -2435,12 +2493,14 @@ record_translation_info(dcontext_t *dcontext, fragment_t *f, instrlist_t *existi
             (!BOOLS_MATCH(instr_is_our_mangling(inst),
                           TEST(TRANSLATE_OUR_MANGLING, entries[i - 1].flags)) ||
              !BOOLS_MATCH(in_clean_call,
-                          TEST(TRANSLATE_CLEAN_CALL, entries[i - 1].flags)))) {
+                          TEST(TRANSLATE_CLEAN_CALL, entries[i - 1].flags)) ||
+             !BOOLS_MATCH(epilogue,
+                          TEST(TRANSLATE_OUR_MANGLING_EPILOGUE, entries[i - 1].flags)))) {
             /* our manglings are usually identical */
             bool identical = instr_is_our_mangling(inst);
             set_translation(dcontext, &entries, &num_entries, i,
                             (ushort)(cpc - f->start_pc), app, identical,
-                            instr_is_our_mangling(inst), in_clean_call);
+                            instr_is_our_mangling(inst), in_clean_call, epilogue);
             last_contig = !identical;
             i++;
         }
@@ -2469,10 +2529,208 @@ record_translation_info(dcontext_t *dcontext, fragment_t *f, instrlist_t *existi
     return info;
 }
 
+#if defined(INTERNAL) && defined(LINUX) && defined(AARCH64)
+#    define STRESS_XL8_RAW(r) (0x7a00000000000000ULL + (r))   /* a register's value */
+#    define STRESS_XL8_SPILL(r) (0x5100000000000000ULL + (r)) /* its spill slot's */
+#    define STRESS_XL8_UNREACHED (-1)
+
+/* Checks the state recreated, from ilist and from a stored table, at cache pc cpc
+ * of f, where x0 (bit 0 of spilled) and x1 (bit 1) are in their TLS spill slots or
+ * not.  The answer must be at the svc with every register its own value except a
+ * spilled x0 or x1, which must come from its slot.
+ */
+static void
+stress_test_syscall_check_pc(dcontext_t *dcontext, fragment_t *f, instrlist_t *ilist,
+                             const translation_info_t *info, cache_pc cpc, int spilled,
+                             app_pc svc_pc)
+{
+    for (int table = 0; table < 2; table++) {
+        priv_mcontext_t mc;
+        recreate_success_t res;
+        if (table == 1 && info == NULL)
+            break;
+        memset(&mc, 0, sizeof(mc));
+        for (int r = 0; r <= 30; r++)
+            reg_set_value_priv(DR_REG_X0 + r, &mc, (reg_t)STRESS_XL8_RAW(r));
+        /* The epilogue's loads address TLS through the stolen register. */
+        reg_set_value_priv(dr_reg_stolen, &mc, (reg_t)os_get_dr_tls_base(dcontext));
+        mc.pc = cpc;
+        if (table == 0) {
+            res = recreate_app_state_from_ilist(
+                dcontext, ilist, (byte *)f->tag, (byte *)FCACHE_ENTRY_PC(f),
+                (byte *)f->start_pc + f->size, &mc, false /*full*/, f->flags);
+        } else {
+            res = recreate_app_state_from_info(dcontext, info, (byte *)f->start_pc,
+                                               (byte *)f->start_pc + f->size, &mc,
+                                               false /*full*/ _IF_DEBUG(f->flags));
+        }
+        bool ok = res == RECREATE_SUCCESS_STATE && mc.pc == svc_pc;
+        for (int r = 0; r <= 30; r++) {
+            reg_t want = (reg_t)(r <= 1 && TEST(1 << r, spilled) ? STRESS_XL8_SPILL(r)
+                                                                 : STRESS_XL8_RAW(r));
+            if (DR_REG_X0 + r == dr_reg_stolen)
+                continue;
+            reg_t got = reg_get_value_priv(DR_REG_X0 + r, &mc);
+            if (got != want) {
+                LOG(THREAD, LOG_INTERP, 1, "  x%d=" PFX " want " PFX "\n", r, got, want);
+                ok = false;
+            }
+        }
+        LOG(THREAD, LOG_INTERP, 3,
+            "  syscall check F%d cpc=" PFX " %s: res=%d pc=" PFX " spilled=%d %s\n",
+            f->id, cpc, table == 1 ? "table" : "list", res, mc.pc, spilled,
+            ok ? "ok" : "WRONG");
+        if (table == 0)
+            ASSERT(ok &&
+                   "-stress_recreate_state: syscall-number test, list: wrong state");
+        else
+            ASSERT(ok &&
+                   "-stress_recreate_state: syscall-number test, table: wrong state");
+    }
+}
+
+/* Returns whether inst is the test's spill of x0, which a spill of x1 and the
+ * test's first ubfm follow.
+ */
+static bool
+stress_is_syscall_check_start(dcontext_t *dcontext, instr_t *inst)
+{
+    bool spill;
+    reg_id_t reg;
+    uint offs;
+    instr_t *next = instr_get_next(inst);
+    return next != NULL && instr_get_next(next) != NULL &&
+        instr_is_meta(instr_get_next(next)) &&
+        instr_get_opcode(instr_get_next(next)) == OP_ubfm &&
+        instr_is_DR_reg_spill_or_restore(dcontext, inst, NULL, &spill, &reg, &offs) &&
+        spill && reg == DR_REG_X0 && offs == os_tls_offset((ushort)TLS_REG0_SLOT);
+}
+
+/* -stress_recreate_state for the test of a run-time syscall number that
+ * mangle_syscall() puts in front of an inlined svc: at each pc from the test's
+ * spills through the svc, recreate a state whose x0 and x1 differ from their spill
+ * slots, from the list and from a stored table, as for a thread stopped there.
+ * Which registers are in their slots at a pc follows from the paths that reach it:
+ * each of the test's two paths restores them before leaving.  We start at the
+ * spills: before them, with the svc's translation too, can come the epilogue of
+ * the previous app instr's mangling (e.g., of a write to the stolen register),
+ * whose state a synthetic context does not model.
+ */
+static void
+stress_test_syscall_check(dcontext_t *dcontext, fragment_t *f, instrlist_t *ilist)
+{
+    instr_t *in, *first = NULL, *svc = NULL;
+    cache_pc cpc, first_cpc = NULL;
+    const ushort slot[2] = { os_tls_offset((ushort)TLS_REG0_SLOT),
+                             os_tls_offset((ushort)TLS_REG1_SLOT) };
+    for (in = instrlist_first(ilist); in != NULL; in = instr_get_next(in)) {
+        if (stress_is_syscall_check_start(dcontext, in))
+            break;
+    }
+    if (in == NULL)
+        return;
+    /* Translation recreates the list (which, unlike the list we emitted, has every
+     * translation set) or keeps a table recorded from such a list.
+     */
+    instrlist_t *rilist = recreate_fragment_ilist(dcontext, NULL, &f, NULL,
+                                                  true /*mangle*/, true /*client*/);
+    if (rilist == NULL)
+        return;
+    for (in = instrlist_first(rilist), cpc = FCACHE_ENTRY_PC(f); in != NULL;
+         cpc += instr_length(dcontext, in), in = instr_get_next(in)) {
+        if (first == NULL && stress_is_syscall_check_start(dcontext, in)) {
+            first = in;
+            first_cpc = cpc;
+        }
+        if (first != NULL && instr_is_app(in) && instr_is_syscall(in)) {
+            svc = in;
+            break;
+        }
+    }
+    ASSERT(svc != NULL && instr_get_translation(first) == instr_get_translation(svc));
+    app_pc svc_pc = instr_get_translation(svc);
+    LOG(THREAD, LOG_INTERP, 2, "stress: syscall-number test in F%d at " PFX "\n", f->id,
+        first_cpc);
+    /* A stored table, as a client's DR_EMIT_STORE_TRANSLATIONS or -store_translations
+     * gives the fragment, unless the fragment keeps a copy of its code instead.
+     */
+    translation_info_t *info = record_translation_info(dcontext, f, rilist);
+    if (translation_info_code_copy(info) != NULL) {
+        translation_info_free(dcontext, info);
+        info = NULL;
+    }
+    void *saved[2];
+    for (int r = 0; r < 2; r++) {
+        saved[r] = d_r_get_tls(slot[r]);
+        d_r_set_tls(slot[r], (void *)STRESS_XL8_SPILL(r));
+    }
+    /* Labels a branch in the test reaches, with the registers spilled there. */
+    struct {
+        instr_t *label;
+        int spilled;
+    } targets[8];
+    int num_targets = 0, spilled = 0, checked = 0;
+    for (in = first, cpc = first_cpc; in != NULL;
+         cpc += instr_length(dcontext, in), in = instr_get_next(in)) {
+        if (instr_is_label(in)) {
+            for (int t = 0; t < num_targets; t++) {
+                if (targets[t].label != in)
+                    continue;
+                ASSERT(spilled == STRESS_XL8_UNREACHED || spilled == targets[t].spilled);
+                spilled = targets[t].spilled;
+            }
+            continue;
+        }
+        if (spilled != STRESS_XL8_UNREACHED) {
+            stress_test_syscall_check_pc(dcontext, f, rilist, info, cpc, spilled, svc_pc);
+            checked++;
+        }
+        if (in == svc)
+            break;
+        bool spill;
+        reg_id_t reg;
+        uint offs;
+        if (instr_is_DR_reg_spill_or_restore(dcontext, in, NULL, &spill, &reg, &offs) &&
+            (reg == DR_REG_X0 || reg == DR_REG_X1) && offs == slot[reg - DR_REG_X0]) {
+            if (spilled != STRESS_XL8_UNREACHED) {
+                if (spill)
+                    spilled |= 1 << (reg - DR_REG_X0);
+                else
+                    spilled &= ~(1 << (reg - DR_REG_X0));
+            }
+        } else if (instr_is_cti(in)) {
+            opnd_t target = instr_get_target(in);
+            if (opnd_is_instr(target) && spilled != STRESS_XL8_UNREACHED) {
+                ASSERT(num_targets < (int)(sizeof(targets) / sizeof(targets[0])));
+                targets[num_targets].label = opnd_get_instr(target);
+                targets[num_targets].spilled = spilled;
+                num_targets++;
+            }
+            /* Past a jump, only a branch target is reached.  (The signal barrier's
+             * exit, past its skip jump, is reached only by patching that jump.)
+             */
+            if (instr_is_ubr(in))
+                spilled = STRESS_XL8_UNREACHED;
+        }
+    }
+    for (int r = 0; r < 2; r++)
+        d_r_set_tls(slot[r], saved[r]);
+    if (info != NULL)
+        translation_info_free(dcontext, info);
+    instrlist_clear_and_destroy(dcontext, rilist);
+    LOG(THREAD, LOG_INTERP, 2, "stress: checked %d pcs of F%d's syscall-number test\n",
+        checked, f->id);
+}
+#endif
+
 #ifdef INTERNAL
 void
 stress_test_recreate_state(dcontext_t *dcontext, fragment_t *f, instrlist_t *ilist)
 {
+#    if defined(LINUX) && defined(AARCH64)
+    if (!TEST(FRAG_IS_TRACE, f->flags))
+        stress_test_syscall_check(dcontext, f, ilist);
+#    endif
 #    ifndef AARCH64 /* XXX: Update this test for AArch64. */
     priv_mcontext_t mc;
     bool res;

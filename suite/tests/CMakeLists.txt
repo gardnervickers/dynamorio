@@ -5725,6 +5725,16 @@ if (UNIX)
       tobuild_ops(linux.a64_syscall_check_synch linux/a64_syscall_check_synch.c
         "-no_hw_cache_consistency" "")
       link_with_pthread(linux.a64_syscall_check_synch)
+      if (DEBUG) # Internal options.
+        # The same from stored translation tables, as a client's
+        # DR_EMIT_STORE_TRANSLATIONS gives: one epilogue per path out of the test.
+        # And at each build of a block with the test, every pc from its first
+        # spill through the svc translated from the list and from a table.
+        torunonly(linux.a64_syscall_check_stored linux.a64_syscall_check_synch
+          linux/a64_syscall_check_synch.c
+          "-no_hw_cache_consistency -store_translations -stress_recreate_state" "")
+        set(linux.a64_syscall_check_stored_expectbase "a64_syscall_check_synch")
+      endif ()
     endif ()
   endif ()
 
