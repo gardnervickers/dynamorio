@@ -951,6 +951,18 @@ enum {
      *  selfmod copy.
      */
     DR_NOTE_SELFMOD_COPY,
+    /**
+     * A label a basic block client may place after a block's last application
+     * instruction to start a cold tail: meta code reached only by the client's
+     * own branches. DR puts the block's final exit (a conditional branch's
+     * fall-through, the jump to an indirect branch lookup or a call's target,
+     * a syscall's exit) before this label instead of at the end of the list,
+     * and applies its end-of-block rules to the instruction before it.
+     * Everything from the label on must be meta. Such a block is never part of
+     * a trace or a coarse unit. A thread found in the tail translates to a pc
+     * only, as in any client meta code.
+     */
+    DR_NOTE_COLD_TAIL,
 };
 
 /**

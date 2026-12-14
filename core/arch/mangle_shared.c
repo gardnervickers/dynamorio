@@ -2615,7 +2615,11 @@ insert_selfmod_sandbox(dcontext_t *dcontext, instrlist_t *ilist, uint flags,
                     } else {
                         /* Next must be the final artificially added jmp! */
                         ASSERT(instr_is_ubr(next_app) &&
-                               instr_get_next(next_app) == NULL);
+                               (instr_get_next(next_app) == NULL ||
+                                /* or a client's cold tail follows it */
+                                (instr_is_label(instr_get_next(next_app)) &&
+                                 instr_get_note(instr_get_next(next_app)) ==
+                                     (void *)DR_NOTE_COLD_TAIL)));
                         /* For sure this is the last jmp out, but it doesn't have to be a
                          * direct jmp but instead it could be the exit branch we add for
                          * an indirect call
