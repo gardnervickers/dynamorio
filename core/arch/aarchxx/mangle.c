@@ -1783,6 +1783,29 @@ insert_authenticate_pointer(dcontext_t *dcontext, instrlist_t *ilist, instr_t *i
 }
 #endif
 
+#if defined(AARCH64) && defined(LINUX)
+/* With dr_reserve_x18(), X18 holds the client's value and the app's X18 is in
+ * the client's TLS slot: an indirect branch on X18 takes its target from there.
+ * The load has the length of the move it replaces.
+ */
+static bool
+x18_target_in_tls(opnd_t target)
+{
+    return x18_reserved && opnd_same(target, opnd_create_reg(DR_REG_X18));
+}
+
+static instr_t *
+x18_target_load(dcontext_t *dcontext)
+{
+    return XINST_CREATE_load(dcontext, opnd_create_reg(IBL_TARGET_REG),
+                             opnd_create_base_disp(dr_reg_stolen, DR_REG_NULL, 0,
+                                                   x18_app_offs, OPSZ_8));
+}
+#else
+#    define x18_target_in_tls(target) false
+#    define x18_target_load(dcontext) NULL
+#endif
+
 instr_t *
 mangle_indirect_call(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
                      instr_t *next_instr, bool mangle_calls, uint flags)
@@ -1797,6 +1820,8 @@ mangle_indirect_call(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
         /* if the target reg is dr_reg_stolen, the app value is in TLS */
         PRE(ilist, instr,
             instr_create_restore_from_tls(dcontext, IBL_TARGET_REG, TLS_REG_STOLEN_SLOT));
+    } else if (x18_target_in_tls(instr_get_target(instr))) {
+        PRE(ilist, instr, x18_target_load(dcontext));
     } else {
         PRE(ilist, instr,
             XINST_CREATE_move(dcontext, opnd_create_reg(IBL_TARGET_REG),
@@ -1885,6 +1910,8 @@ mangle_indirect_jump(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
         /* if the target reg is dr_reg_stolen, the app value is in TLS */
         PRE(ilist, instr,
             instr_create_restore_from_tls(dcontext, IBL_TARGET_REG, TLS_REG_STOLEN_SLOT));
+    } else if (x18_target_in_tls(target)) {
+        PRE(ilist, instr, x18_target_load(dcontext));
     } else {
         PRE(ilist, instr,
             XINST_CREATE_move(dcontext, opnd_create_reg(IBL_TARGET_REG), target));

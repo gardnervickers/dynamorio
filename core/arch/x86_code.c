@@ -300,12 +300,22 @@ new_thread_setup(priv_mcontext_t *mc)
     /* set the thread register if necessary */
     set_thread_register_from_clone_record(crec);
 #    endif
+#    if defined(AARCH64) && defined(LINUX)
+    /* dr_reserve_x18(): a new thread starts with the client's initial value. */
+    if (x18_reserved)
+        mc->r18 = x18_initial;
+#    endif
 
     DEBUG_DECLARE(int rc =)
     dynamo_thread_init(get_clone_record_dstack(crec), mc, crec, false);
     ASSERT(rc != -1); /* this better be a new thread */
     dcontext = get_thread_private_dcontext();
     ASSERT(dcontext != NULL);
+#    if defined(AARCH64) && defined(LINUX)
+    /* ... and the parent's app X18, which the kernel copied into the register. */
+    if (x18_reserved)
+        *x18_app_slot(dcontext) = get_clone_record_x18_value(crec);
+#    endif
 #    if defined(AARCHXX) || defined(RISCV64)
     set_app_lib_tls_base_from_clone_record(dcontext, crec);
 #    endif

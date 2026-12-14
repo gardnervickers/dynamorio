@@ -254,6 +254,9 @@ typedef struct _clone_record_t {
      * init).
      */
     reg_t app_stolen_value;
+#    if defined(AARCH64) && defined(LINUX)
+    reg_t app_x18_value; /* dr_reserve_x18()'s app X18 */
+#    endif
 #    ifdef ARM
     dr_isa_mode_t isa_mode;
 #    endif
@@ -990,6 +993,9 @@ create_clone_record(dcontext_t *dcontext, reg_t *app_thread_xsp)
     record->pcprofile_info = dcontext->pcprofile_field;
 #if defined(AARCHXX) || defined(RISCV64)
     record->app_stolen_value = get_stolen_reg_val(get_mcontext(dcontext));
+#    if defined(AARCH64) && defined(LINUX)
+    record->app_x18_value = x18_reserved ? *x18_app_slot(dcontext) : 0;
+#    endif
 #    ifdef ARM
     record->isa_mode = dr_get_isa_mode(dcontext);
 #    endif
@@ -1120,6 +1126,15 @@ get_clone_record_dstack(void *record)
 }
 
 #if defined(AARCHXX) || defined(RISCV64)
+#if defined(AARCH64) && defined(LINUX)
+reg_t
+get_clone_record_x18_value(void *record)
+{
+    ASSERT(record != NULL);
+    return ((clone_record_t *)record)->app_x18_value;
+}
+#endif
+
 reg_t
 get_clone_record_stolen_value(void *record)
 {
@@ -4999,6 +5014,13 @@ copy_frame_to_stack(dcontext_t *dcontext, thread_sig_info_t *info, int sig,
     if (rtframe) {
         sigframe_rt_t *f_new = (sigframe_rt_t *)sp;
         fixup_rtframe_pointers(dcontext, info, sig, frame, f_new, true /*for app*/, size);
+#if defined(AARCH64) && defined(LINUX)
+        /* dr_reserve_x18(): the handler sees the app's X18, not the client's value,
+         * which the handler itself keeps running with.
+         */
+        if (x18_reserved && dcontext != NULL)
+            f_new->uc.uc_mcontext.SC_FIELD_AARCH64(18) = *x18_app_slot(dcontext);
+#endif
 #ifdef HAVE_SIGALTSTACK
         /* Make sure the frame's sigstack reflects the app stack, both for transparency
          * of the app examining it and for correctness if we detach mid-handler.
@@ -9549,6 +9571,15 @@ handle_sigreturn(dcontext_t *dcontext, void *ucxt_param, int style)
     set_stolen_reg_val(get_mcontext(dcontext), get_sigcxt_stolen_reg(sc));
     /* The linkstub expects DR's TLS to be in the actual register. */
     set_sigcxt_stolen_reg(sc, (reg_t)*get_dr_tls_base_addr());
+#        if defined(AARCH64) && defined(LINUX)
+    /* dr_reserve_x18(): the frame's X18 is the interrupted code's app value; the
+     * register keeps the client's current value, which the handler has updated.
+     */
+    if (x18_reserved) {
+        *x18_app_slot(dcontext) = sc->SC_FIELD_AARCH64(18);
+        sc->SC_FIELD_AARCH64(18) = get_mcontext(dcontext)->r18;
+    }
+#        endif
 
 #        ifdef RISCV64
     set_tp_reg_val(get_mcontext(dcontext), get_sigcxt_tp_reg(sc));
