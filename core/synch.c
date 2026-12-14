@@ -1184,7 +1184,13 @@ synch_with_thread(thread_id_t id, bool block, bool hold_initexit_lock,
             bool vfork_skipped = false;
             if (!THREAD_SYNCH_IS_CLEANED(desired_state) &&
                 !THREAD_SYNCH_IS_TERMINATED(desired_state)) {
-                bool suspended = os_thread_suspend_unless_vfork(trec, &vfork_skipped);
+                /* A thread parked in a futex wait (os_park_pre()) may be left
+                 * running too, when the synch needs no valid mcontext from it.
+                 */
+                bool allow_parked = TEST(THREAD_SYNCH_SKIP_PARKED, flags) &&
+                    desired_state == THREAD_SYNCH_SUSPENDED_VALID_MCONTEXT_OR_NO_XFER;
+                bool suspended =
+                    os_thread_suspend_unless_vfork(trec, &vfork_skipped, allow_parked);
                 if (suspended && vfork_skipped) {
                     LOG(THREAD, LOG_SYNCH, 2,
                         "Thread " TIDFMT " waits in vfork: counted as synched\n", id);

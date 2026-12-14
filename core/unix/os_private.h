@@ -166,6 +166,14 @@ typedef struct _os_thread_data_t {
      */
     bool vfork_waiting;
     int vfork_skips;
+    /* Set, under suspend_lock, while this thread is in DR's syscall path for a
+     * futex wait (-park_futex_waits): from just before do_syscall until its
+     * post-syscall handling, it runs no app code and touches no fragment, so
+     * a synch-all that allows it counts the thread as synched without a suspend
+     * signal, as for vfork (park_skipped records that one did). See os_park_pre().
+     */
+    bool parked;
+    bool park_skipped;
 #ifndef HAVE_MEMINFO_QUERY
     /* Between pre- and post-syscall handling of an app munmap or mremap, which
      * memcache_unmap_begin() counts.

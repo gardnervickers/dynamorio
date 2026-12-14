@@ -1881,6 +1881,12 @@ OPTION_DEFAULT(bool, inline_ignored_syscalls, true,
 OPTION_DEFAULT_INTERNAL(bool, check_unknown_syscalls, IF_AARCH64_ELSE(true, false),
                         "test run-time syscall numbers against the ignorable set "
                         "in the cache")
+/* A thread blocked in a futex wait is in DR's syscall path (ignorable_system_call()
+ * refuses futex); a synch-all flush counts it as synched there without a suspend
+ * signal while it is parked (os_park_pre()).  Linux AArch64 only.
+ */
+OPTION_DEFAULT_INTERNAL(bool, park_futex_waits, IF_AARCH64_ELSE(true, false),
+                        "a synch-all flush need not signal threads blocked in a futex wait")
 #ifdef LINUX
 OPTION_DEFAULT(bool, hook_vsyscall, true, "hook vdso vsyscall if possible")
 /* PR 356503: workaround to allow clients to make syscalls */
