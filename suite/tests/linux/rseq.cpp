@@ -1,5 +1,5 @@
 /* **********************************************************
- * Copyright (c) 2019-2023 Google, Inc.  All rights reserved.
+ * Copyright (c) 2019-2026 Google, Inc.  All rights reserved.
  * **********************************************************/
 
 /*
@@ -112,6 +112,36 @@
 static __thread volatile struct rseq rseq_tls;
 /* Make it harder to find rseq_tls for DR's heuristic by adding more static TLS. */
 static __thread volatile struct rseq fill_up_tls[128];
+#ifdef RSEQ_TEST_LARGE_TLS
+/* i#8183: 64 KB of static TLS puts the struct rseq beyond the 32760-byte reach of an
+ * AArch64 str immediate from the thread pointer: glibc's registration (2.41+ places it
+ * in static TLS after the executable's) and, without glibc's, the end of this array
+ * farther from the thread pointer, which we register (see get_tls_rseq()).
+ */
+static __thread volatile struct rseq large_tls[64 * 1024 / sizeof(struct rseq) + 2]
+    __attribute__((aligned(64)));
+#    define RSEQ_TEST_LARGE_OFFSET (4095 * 8)
+#endif
+
+/* Returns the static-TLS struct rseq that we register when glibc does not. */
+static volatile struct rseq *
+get_tls_rseq()
+{
+#ifdef RSEQ_TEST_LARGE_TLS
+    uintptr_t tp = reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
+    volatile struct rseq *first = &large_tls[0];
+    volatile struct rseq *last = &large_tls[sizeof(large_tls) / sizeof(large_tls[0]) - 1];
+    uintptr_t first_addr = reinterpret_cast<uintptr_t>(first);
+    uintptr_t last_addr = reinterpret_cast<uintptr_t>(last);
+    uintptr_t first_dist = first_addr < tp ? tp - first_addr : first_addr - tp;
+    uintptr_t last_dist = last_addr < tp ? tp - last_addr : last_addr - tp;
+    volatile struct rseq *farther = first_dist > last_dist ? first : last;
+    assert((first_dist > last_dist ? first_dist : last_dist) > RSEQ_TEST_LARGE_OFFSET);
+    return farther;
+#else
+    return &rseq_tls;
+#endif
+}
 
 extern "C" void
 test_rseq_native_abort_handler();
@@ -179,10 +209,14 @@ register_rseq()
         const unsigned int reg_len = __rseq_size > 32 ? __rseq_size : 32;
         int res = syscall(SYS_rseq, reg_rseq, reg_len, 0, RSEQ_SIG);
         assert(res == -1 && (errno == EBUSY || errno == ENOSYS));
+#    ifdef RSEQ_TEST_LARGE_TLS
+        assert(__rseq_offset > RSEQ_TEST_LARGE_OFFSET);
+#    endif
     } else {
 #endif
-        rseq_tls.cpu_id = RSEQ_CPU_ID_UNINITIALIZED;
-        int res = syscall(SYS_rseq, &rseq_tls, sizeof(rseq_tls), 0, RSEQ_SIG);
+        volatile struct rseq *tls_rseq = get_tls_rseq();
+        tls_rseq->cpu_id = RSEQ_CPU_ID_UNINITIALIZED;
+        int res = syscall(SYS_rseq, tls_rseq, sizeof(*tls_rseq), 0, RSEQ_SIG);
         assert(res == 0 || (res == -1 && errno == ENOSYS));
 #ifdef GLIBC_RSEQ
     }
@@ -199,7 +233,7 @@ get_my_rseq()
         return reinterpret_cast<struct rseq *>(
             reinterpret_cast<byte *>(__builtin_thread_pointer()) + __rseq_offset);
 #endif
-    return &rseq_tls;
+    return get_tls_rseq();
 }
 
 #ifdef RSEQ_TEST_FLAT_MAP
@@ -1289,6 +1323,110 @@ test_rseq_writeback_store(void)
 }
 #endif
 
+#ifdef X86
+// Tests a multi-destination store at the end of an rseq region.
+static void
+test_rseq_cmpxchg(void)
+{
+    volatile struct rseq *reg_rseq = get_my_rseq();
+    __u32 id = RSEQ_CPU_ID_UNINITIALIZED;
+    int dummy = 0;
+    __asm__ __volatile__(
+        /* clang-format off */ /* (avoid indenting next few lines) */
+        RSEQ_ADD_TABLE_ENTRY(cmpxchg, 2f, 3f, 4f)
+        /* clang-format on */
+
+        "6:\n\t"
+        /* Store the entry into the ptr. */
+        "leaq rseq_cs_cmpxchg(%%rip), %%rax\n\t"
+        "movq %%rax, %[rseq_cs]\n\t"
+        /* Test a register input to the sequence. */
+        "movl %[cpu_id], %%eax\n\t"
+
+        /* Restartable sequence ending in cmpxchg. */
+        "2:\n\t"
+        "movl %%eax, %[id]\n\t"
+        "mov $0, %%rax\n\t"
+        /* It doesn't matter whether the cmpxchg succeeds or not. */
+        "cmpxchg %%esi, %[dummy]\n\t"
+
+        /* Post-commit. */
+        "3:\n\t"
+        "jmp 5f\n\t"
+
+        /* Abort handler. */
+        /* clang-format off */ /* (avoid indenting next few lines) */
+        ".long " STRINGIFY(RSEQ_SIG) "\n\t"
+        "4:\n\t"
+        "jmp 6b\n\t"
+
+        /* Clear the ptr. */
+        "5:\n\t"
+        "movq $0, %[rseq_cs]\n\t"
+        /* clang-format on */
+
+        : [rseq_cs] "=m"(reg_rseq->rseq_cs), [id] "=m"(id), [dummy] "+m"(dummy)
+        : [cpu_id] "m"(reg_rseq->cpu_id)
+        : "rax", "rsi", "memory");
+    assert(id != RSEQ_CPU_ID_UNINITIALIZED);
+}
+#endif
+
+#ifdef AARCH64
+/* i#8136: a committing store with a second destination: cas writes the compare
+ * register as well as memory.  It is encoded directly so the test needs no LSE flags
+ * (cas w1, w2, [x3]).
+ */
+static void
+test_rseq_cas(void)
+{
+    volatile struct rseq *reg_rseq = get_my_rseq();
+    __u32 id = RSEQ_CPU_ID_UNINITIALIZED;
+    int dummy = 0;
+    __asm__ __volatile__(
+        /* clang-format off */ /* (avoid indenting next few lines) */
+        RSEQ_ADD_TABLE_ENTRY(cas, 2f, 3f, 4f)
+        /* clang-format on */
+
+        "6:\n\t"
+        /* Store the entry into the ptr. */
+        "adrp x0, rseq_cs_cas\n\t"
+        "add x0, x0, :lo12:rseq_cs_cas\n\t"
+        "str x0, %[rseq_cs]\n\t"
+        /* Test a register input to the sequence. */
+        "ldr w0, %[cpu_id]\n\t"
+        "mov x3, %[dummy_addr]\n\t"
+
+        /* Restartable sequence ending in cas. */
+        "2:\n\t"
+        "str w0, %[id]\n\t"
+        "mov w1, #0\n\t"
+        "mov w2, #1\n\t"
+        /* It doesn't matter whether the cas succeeds or not. */
+        ".inst 0x88a17c62\n\t" /* cas w1, w2, [x3] */
+
+        /* Post-commit. */
+        "3:\n\t"
+        "b 5f\n\t"
+
+        /* Abort handler. */
+        /* clang-format off */ /* (avoid indenting next few lines) */
+        ".long " STRINGIFY(RSEQ_SIG) "\n\t"
+        "4:\n\t"
+        "b 6b\n\t"
+
+        /* Clear the ptr. */
+        "5:\n\t"
+        "str xzr, %[rseq_cs]\n\t"
+        /* clang-format on */
+
+        : [rseq_cs] "=m"(reg_rseq->rseq_cs), [id] "=m"(id)
+        : [cpu_id] "m"(reg_rseq->cpu_id), [dummy_addr] "r"(&dummy)
+        : "x0", "x1", "x2", "x3", "memory");
+    assert(id != RSEQ_CPU_ID_UNINITIALIZED);
+}
+#endif
+
 #ifdef RSEQ_TEST_ATTACH
 void *
 rseq_thread_loop(void *arg)
@@ -1509,6 +1647,13 @@ main()
 #ifdef AARCH64
         /* Test nop-ing stores with side effects. */
         test_rseq_writeback_store();
+#endif
+#ifdef X86
+        /* Test committing stores with side effects. */
+        test_rseq_cmpxchg();
+#endif
+#ifdef AARCH64
+        test_rseq_cas();
 #endif
 #ifdef RSEQ_TEST_ATTACH
         /* Detach while the thread is in its rseq region loop. */
