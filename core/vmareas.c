@@ -10879,6 +10879,18 @@ remove_thread_vm_area(dcontext_t *dcontext, app_pc start, app_pc end)
 }
 #endif
 
+bool
+vm_area_shared_deletion_pending(void)
+{
+    bool pending;
+    d_r_mutex_lock(&shared_delete_lock);
+    d_r_mutex_lock(&lazy_delete_lock);
+    pending = todelete->shared_delete != NULL || todelete->lazy_delete_list != NULL;
+    d_r_mutex_unlock(&lazy_delete_lock);
+    d_r_mutex_unlock(&shared_delete_lock);
+    return pending;
+}
+
 /* returns true if the passed in area overlaps any thread executable areas */
 bool
 thread_vm_area_overlap(dcontext_t *dcontext, app_pc start, app_pc end)

@@ -755,6 +755,10 @@ remove_from_lazy_deletion_list(dcontext_t *dcontext, fragment_t *remove);
 bool
 thread_vm_area_overlap(dcontext_t *dcontext, app_pc start, app_pc end);
 
+/* Whether a shared fragment awaits deletion: flushed or lazily deleted, not yet freed. */
+bool
+vm_area_shared_deletion_pending(void);
+
 /* Returns NULL if should re-execute the faulting write
  * Else returns the target pc for a new basic block -- caller should
  * return to d_r_dispatch rather than the code cache.

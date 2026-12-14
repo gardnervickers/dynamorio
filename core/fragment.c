@@ -2310,11 +2310,26 @@ fragment_init_heap(fragment_t *f, app_pc tag, int direct_exits, int indirect_exi
  * temporary struct that is NOT heap allocated and is only safe to use
  * so long as the bb_building_lock is held!
  */
+/* Set once any thread-private fragment has been created: an IC IVAU flush that
+ * skips its synchall (dispatch.c) looks only at shared fragments.
+ */
+DECLARE_NEVERPROT_VAR(static volatile bool private_fragment_created, false);
+
+bool
+fragment_private_created(void)
+{
+    return private_fragment_created;
+}
+
 fragment_t *
 fragment_create(dcontext_t *dcontext, app_pc tag, int body_size, int direct_exits,
                 int indirect_exits, int exits_size, uint flags)
 {
     fragment_t *f;
+    if (!TEST(FRAG_SHARED, flags) && !private_fragment_created) {
+        LOG(GLOBAL, LOG_FRAGMENT, 1, "first thread-private fragment: tag " PFX "\n", tag);
+        private_fragment_created = true;
+    }
     DEBUG_DECLARE(stats_int_t next_id;)
     DOSTATS({
         /* should watch this stat and if it gets too high need to re-do

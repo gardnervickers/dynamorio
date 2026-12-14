@@ -5735,6 +5735,10 @@ if (UNIX)
           "-no_hw_cache_consistency -store_translations -stress_recreate_state" "")
         set(linux.a64_syscall_check_stored_expectbase "a64_syscall_check_synch")
       endif ()
+      # Seedbox's options: shared blocks, no traces, application IC IVAU.
+      tobuild_ops(linux.a64_jit_patch_sites linux/a64_jit_patch_sites.c
+        "-opt_speed -disable_traces -no_hw_cache_consistency -fake_ctr_dic -shared_ignorable_syscall_bbs" "")
+      link_with_pthread(linux.a64_jit_patch_sites)
     endif ()
   endif ()
 
