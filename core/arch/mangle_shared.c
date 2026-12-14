@@ -1980,6 +1980,61 @@ mangle_rseq_finalize(dcontext_t *dcontext, instrlist_t *ilist, fragment_t *f)
 }
 #endif /* LINUX */
 
+#ifdef AARCH64
+/* Whether an A64 instruction may name general register reg, from its encoding
+ * alone, when it is decoded and its raw bits are valid (unmodified since
+ * decoding): false is exact, true means "ask instr_uses_reg()".  Every general
+ * register operand is one of the four 5-bit fields at bits 0, 5, 10 and 16,
+ * except the second of a register pair (CASP and the like: the field names the
+ * even first register) and LD64B/ST64B's eight consecutive registers (in the
+ * 0xf8208000 class, with SWP and some atomics).  Block building asks this of
+ * every instruction, and a full operand scan costs far more than the test.
+ */
+static inline bool
+raw_a64_may_name_gpr(instr_t *instr, reg_id_t reg)
+{
+    uint word, num;
+    /* See raw_a64_may_be_pc_relative() on why an undecoded instr is scanned. */
+    if (!instr_raw_bits_valid(instr) || !instr_operands_valid(instr) ||
+        instr->length != AARCH64_INSTR_SIZE || reg < DR_REG_X0 || reg > DR_REG_X30)
+        return true;
+    word = *(uint *)instr->bytes;
+    num = reg - DR_REG_X0;
+    if ((word & 0xffe08000) == 0xf8208000)
+        return true;
+    for (uint shift = 0; shift <= 16; shift += (shift == 10 ? 6 : 5)) {
+        uint field = (word >> shift) & 0x1f;
+        if (field == num || (field + 1 == num && (num & 1) != 0))
+            return true;
+    }
+    return false;
+}
+
+/* Whether an A64 instruction may have a PC-relative data operand, from its
+ * encoding alone when it is decoded and its raw bits are valid: only ADR, ADRP
+ * and the literal loads (LDR, LDRSW, PRFM and the SIMD LDR) have one.
+ *
+ * An instr whose operands are not decoded is left to the scan, which decodes
+ * it.  Its raw bits need not be what its opcode says: the rseq abort
+ * signature (mangle_rseq_insert_native_sequence()) is an OP_nop carrying the
+ * signature word as raw bits.  That decode, which clears its "our mangling"
+ * flag, is what lets translation step over the signature: kept as our mangling
+ * and decoded later (as an OP_brk), it is an unsupported mangle instr, and a
+ * thread at a pc after it in the rseq block has no full state.  A decoded
+ * instr's scan has no such effect, so skipping it changes nothing.
+ */
+static inline bool
+raw_a64_may_be_pc_relative(instr_t *instr)
+{
+    uint word;
+    if (!instr_raw_bits_valid(instr) || !instr_operands_valid(instr) ||
+        instr->length != AARCH64_INSTR_SIZE)
+        return true;
+    word = *(uint *)instr->bytes;
+    return (word & 0x1f000000) == 0x10000000 || (word & 0x3b000000) == 0x18000000;
+}
+#endif
+
 /* TOP-LEVEL MANGLE
  * This routine is responsible for mangling a fragment into the form
  * we'd like prior to placing it in the code cache
@@ -2129,7 +2184,11 @@ d_r_mangle(dcontext_t *dcontext, instrlist_t *ilist, uint *flags DR_PARAM_INOUT,
          * TODO i#1834: Also mangle stolen register and segment usage in tool code.
          * That may require a new opnd_t bit identifying "app operands".
          */
-        if (instr_has_rel_addr_reference(instr)) {
+        if (
+#    ifdef AARCH64
+            raw_a64_may_be_pc_relative(instr) &&
+#    endif
+            instr_has_rel_addr_reference(instr)) {
             instr_t *res = mangle_rel_addr(dcontext, ilist, instr, next_instr);
             /* i#393: mangle_rel_addr might destroy the instr if it is a LEA,
              * which makes instr point to freed memory.
@@ -2174,7 +2233,8 @@ d_r_mangle(dcontext_t *dcontext, instrlist_t *ilist, uint *flags DR_PARAM_INOUT,
         }
 #endif
 #if defined(AARCH64)
-        if (!instr_is_meta(instr) && instr_uses_reg(instr, dr_reg_stolen)) {
+        if (!instr_is_meta(instr) && raw_a64_may_name_gpr(instr, dr_reg_stolen) &&
+            instr_uses_reg(instr, dr_reg_stolen)) {
             /* A move to or from the stolen register is replaced outright. */
             if (mangle_stolen_reg_move(dcontext, ilist, instr))
                 continue;
