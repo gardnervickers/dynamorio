@@ -2053,8 +2053,11 @@ get_list_of_threads_common(thread_record_t ***list,
                            d_r_get_num_threads());
     mylist = (thread_record_t **)global_heap_alloc(
         max_num * sizeof(thread_record_t *) HEAPACCT(ACCT_THREAD_MGT));
-    for (i = 0; i < HASHTABLE_SIZE(ALL_THREADS_HASH_BITS); i++) {
-        for (tr = all_threads[i]; tr != NULL; tr = tr->next) {
+    /* The table has 4096 buckets and a process usually a few threads: stop once
+     * every thread counted is found (a fork child and every exit walk it).
+     */
+    for (i = 0; i < HASHTABLE_SIZE(ALL_THREADS_HASH_BITS) && cur < max_num; i++) {
+        for (tr = all_threads[i]; tr != NULL && cur < max_num; tr = tr->next) {
             /* include those for which !tr->under_dynamo_control */
             /* don't include those that exited for execve.  there should be
              * no race b/c vfork suspends the parent.  xref i#237/PR 498284.
