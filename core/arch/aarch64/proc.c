@@ -432,10 +432,81 @@ proc_has_feature(feature_bit_t feature_bit)
 #endif
 }
 
+static void
+icache_batch_add(dcontext_t *dcontext, byte *pc)
+{
+    if (dcontext->icache_batch_count == ICACHE_BATCH_PCS) {
+        clear_icache_instrs(dcontext->icache_batch_pc, dcontext->icache_batch_count);
+        dcontext->icache_batch_count = 0;
+    }
+    dcontext->icache_batch_pc[dcontext->icache_batch_count++] = pc;
+}
+
 void
 machine_cache_sync(void *pc_start, void *pc_end, bool flush_icache)
 {
+    dcontext_t *dcontext;
+    size_t length = (byte *)pc_end - (byte *)pc_start;
+    if (length > 0 && (dcontext = get_thread_private_dcontext()) != NULL &&
+        dcontext != GLOBAL_DCONTEXT && dcontext->icache_batch_depth > 0) {
+        /* One aligned instruction never spans two cache lines. */
+        if (length <= AARCH64_INSTR_SIZE && ALIGNED(pc_start, AARCH64_INSTR_SIZE)) {
+            icache_batch_add(dcontext, (byte *)pc_start);
+            return;
+        }
+        if (dcontext->icache_batch_ranges) {
+            static size_t line;
+            size_t dline;
+            byte *pc;
+            if (line == 0 && !get_cache_line_size(&dline, &line))
+                line = 64;
+            ASSERT(line >= AARCH64_INSTR_SIZE);
+            for (pc = (byte *)ALIGN_BACKWARD(pc_start, line); pc < (byte *)pc_end;
+                 pc += line)
+                icache_batch_add(dcontext, pc);
+            return;
+        }
+    }
     clear_icache(pc_start, pc_end);
+}
+
+/* Like machine_cache_sync_batch_begin(), but a range's lines join the batch
+ * too.  Only where no other thread can run the code before the batch ends: a
+ * stale fetch of a whole fragment would run another fragment's bytes.
+ */
+void
+machine_cache_sync_batch_begin_ranges(void)
+{
+    dcontext_t *dcontext = get_thread_private_dcontext();
+    if (dcontext == NULL || dcontext == GLOBAL_DCONTEXT)
+        return;
+    ASSERT(dcontext->icache_batch_depth == 0);
+    dcontext->icache_batch_ranges = true;
+    dcontext->icache_batch_depth++;
+}
+
+void
+machine_cache_sync_batch_begin(void)
+{
+    dcontext_t *dcontext = get_thread_private_dcontext();
+    if (dcontext != NULL && dcontext != GLOBAL_DCONTEXT)
+        dcontext->icache_batch_depth++;
+}
+
+void
+machine_cache_sync_batch_end(void)
+{
+    dcontext_t *dcontext = get_thread_private_dcontext();
+    if (dcontext == NULL || dcontext == GLOBAL_DCONTEXT)
+        return;
+    ASSERT(dcontext->icache_batch_depth > 0);
+    if (--dcontext->icache_batch_depth > 0)
+        return;
+    dcontext->icache_batch_ranges = false;
+    if (dcontext->icache_batch_count == 0)
+        return;
+    clear_icache_instrs(dcontext->icache_batch_pc, dcontext->icache_batch_count);
+    dcontext->icache_batch_count = 0;
 }
 
 DR_API

@@ -2071,8 +2071,14 @@ link_new_fragment(dcontext_t *dcontext, fragment_t *f)
     /* link incoming branches first, so no conflicts w/ self-loops
      * that were just linked being added to future unlinked list
      */
+    /* A thread that runs an incoming branch or an indirect stub before the batch
+     * ends still exits to DR through the old instruction; f itself was flushed
+     * when it was emitted.
+     */
+    machine_cache_sync_batch_begin();
     link_fragment_incoming(dcontext, f, true /*new*/);
     link_fragment_outgoing(dcontext, f, true /*new*/);
+    machine_cache_sync_batch_end();
 }
 
 /* Changes all incoming links to old_f to point to new_f
