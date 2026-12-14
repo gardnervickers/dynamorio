@@ -498,6 +498,51 @@ signal_is_fault(dcontext_t *dcontext, int sig, byte *pc, byte *xsp,
     }
 }
 
+void
+signal_block_suspend(kernel_sigset_t *oset)
+{
+    kernel_sigset_t set;
+    kernel_sigemptyset(&set);
+    kernel_sigaddset(&set, SUSPEND_SIGNAL);
+    sigprocmask_syscall(SIG_BLOCK, &set, oset, sizeof(set));
+}
+
+void
+signal_restore_kernel_mask(kernel_sigset_t *set)
+{
+    sigprocmask_syscall(SIG_SETMASK, set, NULL, sizeof(*set));
+}
+
+#ifdef LINUX
+/* A POSIX timer's signal (SI_TIMER) names its timer (si_timerid) but not whether
+ * it was created with SIGEV_THREAD_ID, which sends it to one thread like tgkill.
+ * We note each timer's kind as it is created (post_system_call()), in a
+ * small table keyed by timer id that our signal handler reads without locks: a
+ * slot holds the id in the high half, and in the low half 1 (valid) plus 2 if the
+ * timer is thread-directed.  A timer we did not see, or whose slot another id has
+ * since taken, counts as process-directed, as before.
+ */
+#    define TIMER_KIND_SLOTS 1024
+static volatile uint64 timer_kind[TIMER_KIND_SLOTS] __attribute__((aligned(8)));
+
+void
+signal_note_timer_created(int timer_id, bool thread_directed)
+{
+    uint64 val = ((uint64)(uint)timer_id << 32) | 1 | (thread_directed ? 2 : 0);
+    ATOMIC_8BYTE_ALIGNED_WRITE(&timer_kind[(uint)timer_id % TIMER_KIND_SLOTS], val,
+                               false);
+}
+
+static bool
+timer_signal_is_thread_directed(kernel_siginfo_t *info)
+{
+    uint id = (uint)info->si_timerid;
+    uint64 val;
+    ATOMIC_8BYTE_ALIGNED_READ(&timer_kind[id % TIMER_KIND_SLOTS], &val);
+    return (val >> 32) == id && TEST(1, val) && TEST(2, val);
+}
+#endif
+
 static bool
 signal_is_process_wide(dcontext_t *dcontext, kernel_siginfo_t *info, byte *pc, byte *xsp)
 {
@@ -537,7 +582,7 @@ signal_is_process_wide(dcontext_t *dcontext, kernel_siginfo_t *info, byte *pc, b
             dcontext->sys_num == SYS_rt_tgsigqueueinfo)
             return false;
         return true;
-    case SI_TIMER: return true;
+    case SI_TIMER: return !timer_signal_is_thread_directed(info);
     case SI_MESGQ: return true;
     case SI_ASYNCIO: return true;
     case SI_SIGIO: return true;
@@ -5801,6 +5846,41 @@ interrupted_at_inlined_syscall(dcontext_t *dcontext, fragment_t *f,
     return at_syscall;
 }
 
+#ifdef AARCH64
+/* An exit stub loads its target into x1 and then branches to it ("ldr x1, ...;
+ * br x1").  If a signal arrives between the two, unlinking the stub
+ * (unlink_fragment_for_signal()) cannot change where the branch goes: x1 already
+ * holds the linked target.  For an indirect exit that is the IBL routine, whose hit
+ * enters the next fragment directly; if that one issues an inlined syscall that
+ * blocks, it waits with our signal queued and blocked in the kernel, forever.  Back
+ * up to the load, so that it reads the unlinked target.
+ */
+static void
+rewind_exit_stub_branch(dcontext_t *dcontext, fragment_t *f, sigcontext_t *sc)
+{
+    uint *pc = (uint *)sc->SC_XIP;
+    if (!ALIGNED(pc, sizeof(uint)) || (byte *)pc <= f->start_pc ||
+        (byte *)pc >= f->start_pc + f->size || *pc != (0xd61f0000 | 1 << 5) /* br x1 */)
+        return;
+    uint prev = *(pc - 1);
+    if ((prev & 0xffc0001f) != 0xf9400001 /* ldr x1, [xn, #imm] */ &&
+        (prev & 0xff00001f) != 0x58000001 /* ldr x1, <literal> */)
+        return;
+    for (linkstub_t *l = FRAGMENT_EXIT_STUBS(f); l != NULL; l = LINKSTUB_NEXT_EXIT(l)) {
+        if (!EXIT_HAS_LOCAL_STUB(l->flags, f->flags))
+            continue;
+        cache_pc stub = EXIT_STUB_PC(dcontext, f, l);
+        /* Stubs follow the body: the branch is in a stub if it is past the first. */
+        if ((byte *)pc > stub) {
+            LOG(THREAD, LOG_ASYNCH, 2,
+                "\tinterrupted at an exit stub's branch: re-running its load\n");
+            sc->SC_XIP = (ptr_uint_t)(pc - 1);
+            return;
+        }
+    }
+}
+#endif
+
 void
 signal_cache_exit(dcontext_t *dcontext)
 {
@@ -6417,6 +6497,9 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                             ASSERT(info->interrupted == NULL || info->interrupted == f);
                         }
                     }
+#ifdef AARCH64
+                    rewind_exit_stub_branch(dcontext, f, sc);
+#endif
                 }
             }
         } else {
@@ -7401,7 +7484,15 @@ main_signal_handler_C(byte *xsp)
         dcontext = GLOBAL_DCONTEXT;
     }
 
-    if (dynamo_exited && d_r_get_num_threads() > 1 && sig == SIGSEGV) {
+    if (dynamo_exited && d_r_get_num_threads() > 1 && sig == SIGSEGV &&
+        /* Our own probes fault on purpose and resume below.  A new thread's
+         * safe_read of the app's TLS (privload_tls_init()) runs under
+         * thread_initexit_lock, which the exit's synch with the other threads
+         * needs: exiting the thread there left the lock held forever.
+         */
+        !is_safe_read_ucxt(ucxt) &&
+        (dcontext == NULL || dcontext == GLOBAL_DCONTEXT ||
+         dcontext->try_except.try_except_state == NULL)) {
         /* PR 470957: this is almost certainly a race so just squelch it.
          * We live w/ the risk that it was holding a lock our release-build
          * exit code needs.
@@ -8001,6 +8092,48 @@ execute_handler_from_cache(dcontext_t *dcontext, int sig, sigframe_rt_t *our_fra
     return true;
 }
 
+/* Signals that interrupted a syscall at our do_syscall keep its continuation for
+ * their frames (use_sigcontext, syscall_origin): the syscall instruction, to issue
+ * it after the handler, while the mcontext has our synthetic EINTR landing.
+ * Natively the kernel settles the syscall once, for the first handler it runs, and
+ * every later frame interrupts that handler.
+ *
+ * Returns the continuation that the frame for sig, which has none of its own, must
+ * resume at instead of the mcontext, if another queued signal has one: an unissued
+ * syscall runs after any handler, and an interrupted one restarts for a handler
+ * with SA_RESTART.
+ */
+static sigpending_t *
+pending_syscall_continuation_for(thread_sig_info_t *info, int sig)
+{
+    for (int i = 1; i <= MAX_SIGNUM; i++) {
+        for (sigpending_t *p = info->sigpending[i]; p != NULL; p = p->next) {
+            if (p->syscall_origin == PENDING_SYSCALL_NOT_ISSUED ||
+                (p->syscall_origin == PENDING_SYSCALL_KERNEL_RESTART &&
+                 info->sighand->action[sig] != NULL &&
+                 TEST(SA_RESTART, info->sighand->action[sig]->flags)))
+                return p;
+        }
+    }
+    return NULL;
+}
+
+/* Once a frame has replaced the app context, the continuations the other queued
+ * signals kept are stale (see above).  Built from one, a later frame would resume
+ * the syscall and abandon the first handler's frame, whose sigreturn then never
+ * restores the app's mask.  Their frames are built from the mcontext instead.
+ */
+static void
+forget_pending_syscall_contexts(thread_sig_info_t *info)
+{
+    for (int i = 1; i <= MAX_SIGNUM; i++) {
+        for (sigpending_t *p = info->sigpending[i]; p != NULL; p = p->next) {
+            p->use_sigcontext = false;
+            p->syscall_origin = PENDING_SYSCALL_NONE;
+        }
+    }
+}
+
 static bool
 execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
 {
@@ -8040,6 +8173,18 @@ execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
         LOG(THREAD, LOG_ASYNCH, 2,
             "%s: using sigcontext, not mcontext (syscall restart)\n", __FUNCTION__);
     } else {
+        sigpending_t *cont = pending_syscall_continuation_for(info, sig);
+        if (cont != NULL) {
+            kernel_ucontext_t *cont_uc = get_ucontext_from_rt_frame(&cont->rt_frame);
+            LOG(THREAD, LOG_ASYNCH, 2,
+                "%s: resuming at the syscall continuation of a queued signal\n",
+                __FUNCTION__);
+            dcontext->next_tag = canonicalize_pc_target(
+                dcontext, (app_pc)SIGCXT_FROM_UCXT(cont_uc)->SC_XIP);
+            ucontext_to_mcontext(mcontext, cont_uc);
+            IF_ARM(dr_set_isa_mode(
+                dcontext, get_pc_mode_from_cpsr(SIGCXT_FROM_UCXT(cont_uc)), NULL));
+        }
         /* copy currently-interrupted-context to frame's context, so we can
          * abandon the currently-interrupted context.
          */
@@ -8146,6 +8291,7 @@ execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
          * canonicalize_pc_target() will set the dcontext ISA mode for us.
          */
         dcontext->next_tag = canonicalize_pc_target(dcontext, mcontext->pc);
+        forget_pending_syscall_contexts(info);
         return true; /* don't try another signal */
     } else if (action == DR_SIGNAL_SUPPRESS ||
                (info->sighand->action[sig] != NULL &&
@@ -8187,6 +8333,7 @@ execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
      * location and convert to non-rt if necessary
      */
     copy_frame_to_stack(dcontext, info, sig, frame, xsp, true /*pending*/);
+    forget_pending_syscall_contexts(info);
     /* now point at the app's frame */
     sc = get_sigcontext_from_app_frame(info, sig, (void *)xsp);
 
@@ -11105,6 +11252,9 @@ handle_nudge_signal(dcontext_t *dcontext, kernel_siginfo_t *siginfo,
         if (f != NULL) {
             if (unlink_fragment_for_signal(dcontext, f, (byte *)sc->SC_XIP))
                 dcontext->interrupted_for_nudge = f;
+#ifdef AARCH64
+            rewind_exit_stub_branch(dcontext, f, sc);
+#endif
         }
     }
 

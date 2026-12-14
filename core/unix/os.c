@@ -5639,6 +5639,9 @@ ignorable_system_call_normalized(int num)
 #endif
     case SYS_setitimer:
     case SYS_getitimer:
+#ifdef LINUX
+    case SYS_timer_create:
+#endif
 #ifdef MACOS
     case SYS_close_nocancel:
 #endif
@@ -5838,8 +5841,13 @@ set_syscall_param(dcontext_t *dcontext, int param_num, reg_t new_value)
  * (syscall_start_ns, from os_syscall_restart_pre()).
  */
 #    define RESTART_FUTEX_WAIT 0
+#    define RESTART_FUTEX_WAKE 1
+#    define RESTART_FUTEX_REQUEUE 3
+#    define RESTART_FUTEX_CMP_REQUEUE 4
+#    define RESTART_FUTEX_WAKE_OP 5
 #    define RESTART_FUTEX_LOCK_PI 6
 #    define RESTART_FUTEX_WAIT_BITSET 9
+#    define RESTART_FUTEX_WAKE_BITSET 10
 #    define RESTART_FUTEX_WAIT_REQUEUE_PI 11
 #    define RESTART_FUTEX_LOCK_PI2 13
 #    define RESTART_FUTEX_CMD_MASK 0x7f
@@ -6074,8 +6082,9 @@ os_syscall_fail_eintr(dcontext_t *dcontext)
  * the instruction to restart an interrupted syscall only for the -ERESTARTSYS,
  * -ERESTARTNOINTR and (without a handler) -ERESTARTNOHAND results.  These sleeps
  * give none of them: an interrupted one fails with EINTR with a handler, or
- * becomes restart_syscall after a stop (-ERESTART_RESTARTBLOCK).  We put the
- * thread back there ourselves to issue a syscall again after our own signal
+ * becomes restart_syscall after a stop (-ERESTART_RESTARTBLOCK).  Futex wakes and
+ * requeues never wait, so no signal interrupts them.  We put the thread back there
+ * ourselves to issue a syscall again after our own signal
  * (restart_syscall_interrupted_by_us()), with its timeout already advanced.
  */
 bool
@@ -6093,6 +6102,10 @@ os_syscall_unissued_at_syscall_instr(dcontext_t *dcontext, reg_t sysnum, reg_t a
     case SYS_clock_nanosleep: return !TESTANY(RESTART_TIMER_ABSTIME, (int)arg1);
     case SYS_futex: {
         int cmd = (int)arg1 & RESTART_FUTEX_CMD_MASK;
+        if (cmd == RESTART_FUTEX_WAKE || cmd == RESTART_FUTEX_WAKE_BITSET ||
+            cmd == RESTART_FUTEX_WAKE_OP || cmd == RESTART_FUTEX_REQUEUE ||
+            cmd == RESTART_FUTEX_CMP_REQUEUE)
+            return true;
         /* Without a timeout an interrupted wait gives -ERESTARTSYS. */
         return (cmd == RESTART_FUTEX_WAIT || cmd == RESTART_FUTEX_WAIT_BITSET) &&
             arg3 != 0;
@@ -8217,8 +8230,20 @@ static void
 os_vfork_post(dcontext_t *dcontext)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    /* Only this thread sets vfork_waiting, and a synch-all skips us only while it
+     * is set, so after any other clone there is nothing to do.  Do not take our
+     * own suspend_lock then: a synch-all's suspend signal sent just before can land
+     * while we hold it, and the synch-all would then wait forever for that lock to
+     * resume us (seen as an exit-time hang on x86-64 after thread-creating clones).
+     */
+    if (!ostd->vfork_waiting) {
+        ASSERT(ostd->vfork_skips == 0);
+        return;
+    }
+    /* Likewise, keep our suspend signal blocked while we hold suspend_lock. */
+    kernel_sigset_t prev_set;
+    signal_block_suspend(&prev_set);
     d_r_mutex_lock(&ostd->suspend_lock);
-    bool waited = ostd->vfork_waiting;
     ostd->vfork_waiting = false;
     /* A fork releases all_threads_synch_lock before entering the kernel, but
      * does not resume its synchronized threads until os_fork_post. Waiting on
@@ -8230,12 +8255,13 @@ os_vfork_post(dcontext_t *dcontext)
     while (ostd->vfork_skips > 0) {
         int skips = ostd->vfork_skips;
         d_r_mutex_unlock(&ostd->suspend_lock);
+        signal_restore_kernel_mask(&prev_set);
         ksynch_wait(&ostd->vfork_skips, skips, 0);
+        signal_block_suspend(NULL);
         d_r_mutex_lock(&ostd->suspend_lock);
     }
     d_r_mutex_unlock(&ostd->suspend_lock);
-    if (!waited)
-        return;
+    signal_restore_kernel_mask(&prev_set);
     d_r_mutex_lock(&all_threads_synch_lock);
     d_r_mutex_unlock(&all_threads_synch_lock);
     set_synch_state(dcontext, THREAD_SYNCH_NONE);
@@ -9715,6 +9741,11 @@ pre_system_call(dcontext_t *dcontext)
     }
 
 #ifdef LINUX
+    case SYS_timer_create:
+        /* save for post */
+        dcontext->sys_param1 = sys_param(dcontext, 1);
+        dcontext->sys_param2 = sys_param(dcontext, 2);
+        break;
     case SYS_madvise:
         /* save for post */
         dcontext->sys_param0 = sys_param(dcontext, 0);
@@ -10467,6 +10498,26 @@ post_system_call(dcontext_t *dcontext)
         break;
     }
 #ifdef LINUX
+    case SYS_timer_create: {
+        /* Note whether the timer's signal goes to one thread (SIGEV_THREAD_ID),
+         * so our handler does not hand it to another (signal_is_process_wide()).
+         * A NULL sigevent means SIGEV_SIGNAL to the process.
+         */
+        struct {
+            ptr_int_t value;
+            int signo;
+            int notify;
+        } sev;
+        int timer_id;
+        if (success &&
+            d_r_safe_read((void *)dcontext->sys_param2, sizeof(timer_id), &timer_id)) {
+            bool thread_directed = dcontext->sys_param1 != 0 &&
+                d_r_safe_read((void *)dcontext->sys_param1, sizeof(sev), &sev) &&
+                TEST(4 /*SIGEV_THREAD_ID*/, sev.notify);
+            signal_note_timer_created(timer_id, thread_directed);
+        }
+        break;
+    }
     case SYS_madvise: {
         int advice = (int)dcontext->sys_param2;
         app_pc addr = (app_pc)dcontext->sys_param0;

@@ -421,10 +421,26 @@ storm_round(int round, rng_t *r, timer_t t2, timer_t t3, long *eintr_total)
      * loaded host can delay the timer interrupt by several periods.
      */
     siginfo_t si3;
-    struct timespec wait3 = { 60, 0 };
     uint64_t t3_cut = monotonic_ns();
     ROLE(main);
-    int got3 = sigtimedwait(&s3, &si3, &wait3) == sig_t3;
+    /* The wait can also end with EINTR and no signal: a handler that interrupted
+     * one of the joins or semaphore waits above can leave a futex wake in flight
+     * (the kernel's deferred wake queue), which then lands here.  Wait again for
+     * the rest of the bound; a handler that does run is counted as before.
+     */
+    int got3 = 0;
+    for (;;) {
+        uint64_t spent = monotonic_ns() - t3_cut, bound = 60000000000ULL;
+        if (spent >= bound)
+            break;
+        struct timespec wait3 = { (time_t)((bound - spent) / 1000000000ULL),
+                                  (long)((bound - spent) % 1000000000ULL) };
+        int got = sigtimedwait(&s3, &si3, &wait3);
+        if (got == sig_t3)
+            got3 = 1;
+        if (got >= 0 || errno != EINTR)
+            break;
+    }
     uint64_t t3_end = monotonic_ns();
     if (got3)
         st.t3_acct += 1 + si3.si_overrun;

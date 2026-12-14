@@ -1016,3 +1016,51 @@ fn public_observer_delivers_signal_queued_inside_clean_call() {
         );
     }
 }
+
+/// Two signals queued at one interrupted read settle it once: the first handler
+/// to run decides between restart and EINTR, and the other's frame nests on it.
+#[test]
+fn two_signals_at_one_interrupted_read_settle_it_once() {
+    triplet(
+        "pending_restart_order",
+        &["2000"],
+        1,
+        &["pending restart order iterations=2000", "OK"],
+    );
+}
+
+/// A process exits while other threads keep creating threads: a new thread
+/// caught between its clone and its initialization must not hold up the exit.
+#[test]
+fn process_exit_while_threads_are_being_created() {
+    triplet(
+        "exit_during_clone",
+        &["50"],
+        1,
+        &["exit during clone rounds=50", "OK"],
+    );
+}
+
+/// A SIGEV_THREAD_ID timer's signal stays with its thread while that thread
+/// blocks it, even when another thread has it unblocked.
+#[test]
+fn thread_directed_timer_signal_waits_for_its_thread() {
+    triplet(
+        "timer_thread_directed",
+        &["2000"],
+        1,
+        &["timer thread directed rounds=2000", "OK"],
+    );
+}
+
+/// A signal that lands on an exit stub's branch still interrupts the blocking
+/// syscall that the next fragment issues.
+#[test]
+fn signal_at_exit_stub_branch_interrupts_next_blocking_read() {
+    triplet(
+        "stub_branch_signal",
+        &["400000"],
+        1,
+        &["stub branch signal signals=400000", "OK"],
+    );
+}
