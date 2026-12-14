@@ -1698,7 +1698,7 @@ vm_area_flush_granule(void)
     if (INTERNAL_OPTION(hw_cache_consistency) || granule == 0 ||
         (granule & (granule - 1)) != 0 /* not a power of 2 */)
         return 0;
-    return granule < PAGE_SIZE ? PAGE_SIZE : granule;
+    return granule < 256 ? 256 : granule;
 }
 
 /* thread-shared initialization that should be repeated after a reset */
